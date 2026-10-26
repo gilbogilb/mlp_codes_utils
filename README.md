@@ -1,6 +1,6 @@
 # mlputils
 
-Tools for the full lifecycle of machine learning interatomic potentials: generating DFT reference data, creating train/test datasets, training potentials via offline active learning, and benchmarking predictions against DFT. Targets FCC metals (Cu, Au, Al) and their nanoparticles.
+Tools for the full lifecycle of machine learning interatomic potentials: generating DFT reference data, creating train/test datasets, training potentials via offline active learning, and benchmarking predictions against DFT. Targets FCC metals (Cu, Au, Al) and their nanoparticles. 
 
 ## Installation
 
@@ -79,3 +79,6 @@ restores the parameters in use immediately before that optimization. Newly added
 training structures and sparse environments stay in the GP. Matrices are rebuilt
 using the restored parameters, and logs record the rollback and actual parameters
 in use. `discard` is not implemented and is rejected before training begins.
+
+## Citation
+As of now, a doi is available to reference to this (wip) package: [![DOI](https://zenodo.org/badge/1140536520.svg)](https://doi.org/10.5281/zenodo.23668058)
