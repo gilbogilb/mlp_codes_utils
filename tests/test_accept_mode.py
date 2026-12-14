@@ -39,7 +39,8 @@ def test_native_rollback_retains_added_environments_and_predictions(monkeypatch,
   return SimpleNamespace(x=candidate,fun=actual[0] if isinstance(actual,tuple) else actual,jac=np.zeros(4))
  monkeypatch.setattr(o,'minimize',optimizer)
  options=dict(cfg['optimizer_options']);options['loss_function_config']={'name':loss,'weights':[1.,.1,0.]}
- assert o.optimize_hyps(gp,**options)
+ rollback,_ = o.optimize_hyps(gp,**options)
+ assert rollback
  np.testing.assert_array_equal(gp.hyperparameters,old)
  assert len(gp.training_structures)==count
  assert [[int(i) for i in v] for v in gp.sparse_indices[0]]==indices

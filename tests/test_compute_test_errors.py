@@ -157,12 +157,12 @@ def test_benchmark_main_saves_error_metrics(tmp_path, monkeypatch):
 
 
 def test_offline_error_logging_accepts_in_memory_dataset(tmp_path):
-    from mlputils.offline_training import log_errors_gibo
+    from mlputils.offline_training import log_errors
 
     errors = b.compute_test_errors(Model(), {'offline_test': reference_frames(False)},
                                    -10., -20., use_norm=False, out_folder=str(tmp_path))
     energy_log, force_log = io.StringIO(), io.StringIO()
-    log_errors_gibo(errors, energy_log, force_log, 7)
+    log_errors(errors, energy_log, force_log, 7)
     assert energy_log.getvalue().split() == ['7', '2.0']
     step, force_mae = force_log.getvalue().split()
     assert step == '7'
