@@ -706,6 +706,14 @@ def main(config_file):
     train, test = make_sets(config)
     train_offline(config, train, test)
 
-if __name__=='__main__':
 
+def cli():
+    if len(sys.argv) < 2:
+        print('usage:', sys.argv[0], ' <config_file>')
+        sys.exit(1)
     main(sys.argv[1])
+    print('Done.')
+
+
+if __name__ == '__main__':
+    cli()

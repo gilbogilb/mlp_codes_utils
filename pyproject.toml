@@ -25,7 +25,8 @@ all = [
 ]
 
 [project.scripts]
-benchmark = "mlputils.benchmark:cli"
+mlpu_benchmark = "mlputils.benchmark:cli"
+mlpu_train_sgp = "mlputils.offline_training:cli"
 
 [build-system]
 requires = ["setuptools", "wheel"]
