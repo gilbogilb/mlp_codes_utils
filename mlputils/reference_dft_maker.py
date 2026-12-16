@@ -224,12 +224,12 @@ def input_iso(symbol, pseudo_dir, parameters, nspin=2, starting_magnetization=1.
     #are chosen and ideally i would like to perform a first looser calculation
     #and a second more precise one starting from the initially computed wfc
     #so this function should write two input files
-    #smearing divider eventually further reduces the smeraing passed from parameters
+    #smearing divider eventually further reduces the smearing passed from parameters
     #as large smearing makes convergence very hard
 
     #generate structure
     iso_atom = Atoms([symbol],[[0.,0.,0.]], pbc=False)
-    iso_atom.center(vacuum = parameters.get('vacuum', vacuum) )
+    iso_atom.center(vacuum = vacuum )
 
     kpts    = None
     pseudos = parameters.get('pseudos') 
@@ -246,7 +246,7 @@ def input_iso(symbol, pseudo_dir, parameters, nspin=2, starting_magnetization=1.
     if mixing_beta is not None:
         input_data['electrons']['mixing_beta'] = mixing_beta
 
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_iso.pwi'), iso_atom, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
+    write(output_path(parameters.get('output_folder', './'), f'{symbol}_iso_{vacuum}.pwi'), iso_atom, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
     
     return
 

@@ -14,7 +14,7 @@ from mlputils._outputs import output_path, in_output_folder
 
 from ase.io import write
 
-from mlputils.makesets import *
+from mlputils.makesets import make_sets
 from mlputils.benchmark import compute_test_errors, get_isolated_atom_energy
 
 from flare.atoms import FLARE_Atoms
@@ -244,36 +244,41 @@ def train_offline(config, train_set, test_set):
     #initialize variables and objects
 
     rollback_mode = config.get("when_rollback", "accept")
-    if rollback_mode != "accept":
-        raise ValueError(
-            "when_rollback must be 'accept'; discarding environments is not implemented"
-        )
+    if rollback_mode not in ("accept", "discard"):
+        raise ValueError("when_rollback must be 'accept' or 'discard'")
 
     #use function from flare package
     #set stress_training in the config file, eventually
     flare_calc, kernels = get_sgp_calc(config["flare_calc"])
     #returns a flare ASE calculator and the kernels
 
-    optimize_every = config["optimize_every"]
+    optimize_every = config.get("optimize_every", 1)
     min_optimize   = config["min_optimize"]
     max_optimize   = config["max_optimize"]
 
     call_threshold = config["call_threshold"]
     add_threshold  = config["add_threshold"]
 
-    nr_initial_envs   = config.get("nr_initial_envs")         #can be None if percentage_initial_envs is set
-    perc_initial_envs = config.get("percentage_initial_envs") #one of the two has to be set
+    nr_initial_envs   = config.get("nr_initial_envs", None)         #can be None if percentage_initial_envs is set
+    perc_initial_envs = config.get("percentage_initial_envs", None) #one of the two has to be set
 
-    compute_errors_per_step = config.get('errors_per_step', True)
+    compute_errors_every = config.get('compute_errors_every', 0) #0 means do not compute them
 
     iso_energies = config["flare_calc"]["single_atom_energies"] #for convenience. A list with all the single-atom energies for the species in the system
 
-    files_prefix = config["files_prefix"]
+    files_prefix = config.get("files_prefix", 'flare_')
     output_folder = config.get("output_folder", "./")
 
     oracle_calls = 1
+    # For discard mode: keep a replayable record of accepted additions so we
+    # can rebuild a clean GP without relying on C++ object snapshotting.
+    accepted_additions = []  # list of dicts: {conf, forces, energy, stress, indices}
+    rejected_additions = []
 
     file_log, file_hyps, file_lik, file_maes_e, file_maes_f = init_log(output_folder, files_prefix, train_set, test_set)
+    # Cache the model-predicted isolated-atom energy the first time test errors
+    # are actually computed (FLARE cannot predict it before the GP has data).
+    E_iso_model = None
 
     #start training
     file_log.write('Training starts...')
@@ -312,6 +317,10 @@ def train_offline(config, train_set, test_set):
     
             #log / store info
             conf.info["sparse_set"] = np.array(indices)
+            accepted_additions.append({
+                "conf": conf, "forces": forces, "energy": energy, "stress": stress,
+                "indices": np.array(indices, copy=True),
+            })
             file_log.write('initialized gp with random environments: atoms' + np.array2string(indices) + '\n')
             file_log.flush()
 
@@ -334,6 +343,9 @@ def train_offline(config, train_set, test_set):
 
                 #get high uncertainty configs
                 indices = np.flatnonzero(np.any(np.asarray(stds) > add_threshold, axis=1))
+                # In discard mode we can rebuild from the accepted-additions
+                # record, so no C++ GP snapshot is needed (and keeping two live
+                # SparseGP C++ objects around can segfault in FLARE).
                 sgp.update_db(flare_conf, forces=forces, energy=energy, stress=stress, custom_range=indices) #different from davide, but as in flare-otf. Could it be differnt for the full set?
                 conf.info["sparse_set"] = np.array(indices)
 
@@ -354,15 +366,49 @@ def train_offline(config, train_set, test_set):
                     rollback, neglik = optimize_hyps(sgp.sparse_gp, **config["optimizer_options"])
 
                     if rollback:
-                        file_log.write(
-                            'optimization rejected: restored previous hyperparameters; '
-                            'kept the newly added environments (accept mode).\n'
-                        )
+                        if rollback_mode == "discard":
+                            # Reset the C++ sparse GP in place and replay only the
+                            # additions accepted before this frame.  Rebinding the
+                            # whole SGP_Calculator/SGP_Wrapper makes later FLARE
+                            # uncertainty predictions segfault; replacing just the
+                            # sparse_gp on the existing wrapper avoids that.
+                            from flare.bffs.sgp._C_flare import SparseGP
+                            old_hyps = np.array(sgp.sparse_gp.hyperparameters, copy=True)
+                            old_jitter = sgp.sparse_gp.Kuu_jitter
+                            kernels = sgp.sparse_gp.kernels
+                            sgp.sparse_gp = SparseGP(kernels, *old_hyps[-3:])
+                            sgp.sparse_gp.Kuu_jitter = old_jitter
+                            for rec in accepted_additions:
+                                sgp.update_db(
+                                    FLARE_Atoms.from_ase_atoms(rec["conf"], copy_calc_results=True),
+                                    forces=rec["forces"], energy=rec["energy"],
+                                    stress=rec["stress"], custom_range=rec["indices"],
+                                )
+                            conf.info.pop("sparse_set", None)
+                            oracle_calls -= 1
+                            file_log.write(
+                                'optimization rejected: restored previous hyperparameters '
+                                'and discarded the newly added environments (discard mode).\n'
+                            )
+                            file_log.flush()
+                            rejected_additions.append(conf.copy())
+                            # Skip lik/MAE logging for this frame: the add was undone.
+                            continue
+                        else:
+                            file_log.write(
+                                'optimization rejected: restored previous hyperparameters; '
+                                'kept the newly added environments (accept mode).\n'
+                            )
                     else:
                         file_log.write('optimization accepted.\n')
                     # Record the actual parameters in use, including restored values.
                     file_hyps.write(f"{i}\t{' '.join(map(str, sgp.sparse_gp.hyperparameters))}\n")
                     file_hyps.flush()
+                    # This add was accepted (optimization accepted or no rollback).
+                    accepted_additions.append({
+                        "conf": conf, "forces": forces, "energy": energy, "stress": stress,
+                        "indices": np.array(indices, copy=True),
+                    })
 
                 if neglik is None:
                     neglik, _ = compute_negative_likelihood_grad_stable(
@@ -371,11 +417,15 @@ def train_offline(config, train_set, test_set):
 
                 #log_errors(sgp.sparse_gp, test_set) TODO - for backwards compatibility
                 #check errors for the learning curve
-                E_iso = iso_energies[0] #TODO: extend to multi-specie
-                E_iso_model = get_isolated_atom_energy(flare_calc, conf.get_chemical_symbols()[0])
-                if compute_errors_per_step:
-                    errors = compute_test_errors(flare_calc, {'offline_test': test_set}, E_iso, E_iso_model, use_norm=False, out_folder=output_folder, tqdm_extra_string=f'step={i}')
-                    log_errors(errors, file_maes_e, file_maes_f, i)
+                if compute_errors_every!=0:
+                    if i%compute_errors_every==0:
+                        E_iso = iso_energies[0] #TODO: extend to multi-specie
+                        if E_iso_model is None:
+                            E_iso_model = get_isolated_atom_energy(
+                                flare_calc, conf.get_chemical_symbols()[0]
+                            )
+                        errors = compute_test_errors(flare_calc, {'offline_test': test_set}, E_iso, E_iso_model, use_norm=False, out_folder=output_folder, tqdm_extra_string=f'step={i}')
+                        log_errors(errors, file_maes_e, file_maes_f, i)
 
                 file_lik.write(f"{i}\t{neglik}\t{sgp.sparse_gp.n_sparse}\n")
                 file_lik.flush()
@@ -399,6 +449,8 @@ def train_offline(config, train_set, test_set):
     # above; FLARE itself owns the training structures and sparse-indices state.
     added_structures = [conf for conf in train_set if "sparse_set" in conf.info]
     write(output_path(output_folder, 'added_structures.xyz'), added_structures)
+    if len(rejected_additions) != 0:
+        write(output_path(output_folder, 'rejected_structures.xyz'), rejected_additions)
 
     #end logging
     now = datetime.now()

@@ -78,7 +78,12 @@ fall outside the existing strict `minhyps < abs(hyps) < maxhyps` limits, the lea
 restores the parameters in use immediately before that optimization. Newly added
 training structures and sparse environments stay in the GP. Matrices are rebuilt
 using the restored parameters, and logs record the rollback and actual parameters
-in use. `discard` is not implemented and is rejected before training begins.
+in use.
+
+`discard` also restores the previous hyperparameters, but additionally rolls back
+the environments/structure added in that same optimization iteration (the GP is
+rebuilt from the previously accepted additions). The rejected frame is not logged
+as an accepted training step.
 
 ## Citation
 As of now, a doi is available to reference to this (wip) package: [![DOI](https://zenodo.org/badge/1140536520.svg)](https://doi.org/10.5281/zenodo.23668058)

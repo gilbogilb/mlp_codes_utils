@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest,yaml
 from ase.build import bulk
+from ase.io import read
 from ase.calculators.emt import EMT
 from ase.calculators.singlepoint import SinglePointCalculator
 from flare.bffs.sgp.calculator import SGP_Calculator
@@ -75,7 +76,31 @@ def test_training_restores_last_successful_parameters_and_exports_environments(t
  np.testing.assert_allclose(logged[1,1:],accepted[0])
  a=data[-1].copy();a.calc=loaded;assert np.isfinite(a.get_potential_energy())
 
-def test_discard_is_rejected_before_model_initialization(monkeypatch):
- monkeypatch.setattr(o,'get_sgp_calc',lambda cfg:pytest.fail('model initialized before validation'))
- with pytest.raises(ValueError,match='discarding environments is not implemented'):
-  o.train_offline({'when_rollback':'discard'},[],[])
+@pytest.mark.parametrize('loss',['negative_likelihood','huber'])
+def test_training_discards_added_environments_on_rejected_optimization(tmp_path,monkeypatch,loss):
+ monkeypatch.chdir(tmp_path);cfg=config();cfg['output_folder']='results';cfg['when_rollback']='discard'
+ data=frames();accepted=[];calls=[]
+ def optimizer(fun,x,args,**kw):
+  candidate=x.copy()
+  if not calls:
+   candidate*=1.05;accepted.append(candidate.copy())
+  else:candidate[0]=99.
+  calls.append(candidate.copy());value,grad=fun(candidate,*args)
+  return SimpleNamespace(x=candidate,fun=value,jac=grad)
+ monkeypatch.setattr(o,'minimize',optimizer)
+ o.train_offline(cfg,data,[data[-1]])
+ assert len(calls)==2
+ loaded,kernels=SGP_Calculator.from_file('results/accept_model.json')
+ np.testing.assert_allclose(loaded.gp_model.hyps,accepted[0])
+ # First add was accepted (and optimized), second add was rejected and discarded.
+ assert len(loaded.gp_model.sparse_gp.training_structures)==2
+ assert len(loaded.gp_model.sparse_gp.sparse_indices[0])==2
+ assert all(len(v)>0 for v in loaded.gp_model.sparse_gp.sparse_indices[0])
+ log=Path('results/training_accept.log').read_text()
+ assert 'discarded the newly added environments (discard mode)' in log
+ assert Path('results/rejected_structures.xyz').is_file()
+ assert len(read('results/rejected_structures.xyz',':'))==1
+ logged=np.loadtxt('results/hyps_accept.dat')
+ # Only the accepted optimization is logged.
+ np.testing.assert_allclose(np.atleast_2d(logged)[:,1:], [accepted[0]])
+ a=data[-1].copy();a.calc=loaded;assert np.isfinite(a.get_potential_energy())

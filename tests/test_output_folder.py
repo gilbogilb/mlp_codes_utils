@@ -30,7 +30,7 @@ def test_offline_main_outputs(tmp_path,monkeypatch,mode):
  data=frames();write('input-train.xyz',data);write('input-test.xyz',[data[-1]])
  cfg=yaml.safe_load((ROOT/'workflows_examples/offline_setup.yaml').read_text())
  cfg.pop('output_folder', None)
- cfg.update(setting,dataset_style='intact',train_file='input-train.xyz',test_file='input-test.xyz',files_prefix='outputcheck',nr_initial_envs=2,min_optimize=100,max_optimize=200,call_threshold=0.,add_threshold=1e-15)
+ cfg.update(setting,dataset_style='intact',train_file='input-train.xyz',test_file='input-test.xyz',files_prefix='outputcheck',nr_initial_envs=2,min_optimize=100,max_optimize=200,call_threshold=0.,add_threshold=1e-15,compute_errors_every=1)
  cfg['flare_calc']['descriptors'][0].update(nmax=2,lmax=1)
  cfg['flare_calc'].update(single_atom_energies=[0.])
  Path('setup.yaml').write_text(yaml.safe_dump(cfg))
