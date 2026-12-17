@@ -54,7 +54,12 @@ def make_random_sets(files, test_ratio=0.1, valid_ratio=0.0, seed=None, per_file
 
         else:
             all_configs += configs
-    
+
+    if per_file_splitting:
+        #mix configurations from different files (otherwise they stay in file order)
+        random.shuffle(train_set)
+        random.shuffle(test_set)
+        random.shuffle(valid_set)
 
     if not per_file_splitting:
         random.shuffle(all_configs)
@@ -152,11 +157,11 @@ def sort_by_gcn(conf_set, cutoff, pbc=True):
     gcn_sds = np.zeros(len(conf_set))
 
     for i, frame in enumerate(conf_set):
-        _, gcns = agcn_calculator(frame.get_positions(), cutoff, pbc=pbc, box=frame.get_cell())
+        _, gcns = agcn_calculator(frame.get_positions(wrap=pbc), cutoff, pbc=pbc, box=frame.cell.array)
         sd = np.std(gcns)
         gcn_sds[i] = sd
     
-    ids = np.argsort(gcn_sds)
+    ids = np.argsort(gcn_sds, kind="stable") #stable: ties keep the (random) input order
     gcn_sds = gcn_sds[ids]
     sorted_frames = [conf_set[i] for i in ids]
 
@@ -172,7 +177,7 @@ def sort_by_cnap_number(frames, cutoff, pbc=True):
     cnap_ratios = np.zeros(len(frames))
     
     for i, frame in enumerate(frames):  
-        cnas = cna_peratom(frame.get_positions(), cutoff, pbc, box=frame.get_cell())
+        cnas = cna_peratom(frame.get_positions(wrap=pbc), cutoff, pbc, box=frame.cell.array)
         pattern_counter = Counter()
 
         #expand signatures by their count and sort to get permutation invariance
@@ -186,7 +191,7 @@ def sort_by_cnap_number(frames, cutoff, pbc=True):
 
         cnap_ratios[i] = len(pattern_counter) / len(frame)
 
-    ids    = np.argsort(cnap_ratios)
+    ids    = np.argsort(cnap_ratios, kind="stable") #stable: ties keep the (random) input order
     sorted_frames = [frames[i] for i in ids]  
 
     return sorted_frames, cnap_ratios[ids], ids
