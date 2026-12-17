@@ -51,7 +51,11 @@ def compute_negative_likelihood_grad_stable(
 
     return negative_likelihood, negative_likelihood_gradient
 
-def optimize_hyps(gp_model, 
+class _NonFiniteLoss(Exception):
+    """Raised when the hyperparameter loss or its gradient is not finite."""
+
+
+def optimize_hyps(gp_model,
                 opt_method,
                 minhyps,
                 maxhyps,
@@ -87,22 +91,37 @@ def optimize_hyps(gp_model,
         arguments = (gp_model,loss_function_config["weights"])
         jac = "2-points"
 
-    optimization_result = minimize(
-                loss_function,
-                initial_guess,
-                arguments,
-                method=opt_method,
-                jac=jac,
-                options={
-                    "disp": False,
-                    "gtol": gtol ,
-                    "maxiter": max_iterations,
-                    "eps" : np.array([1e-3,1e-4,1e-4,1e-5])
-                }
-            )
+    # Never hand non-finite hyperparameters to the C++ SparseGP (that
+    # segfaults), and stop as soon as the loss or its gradient is not finite:
+    # the optimization is then treated as failed and rolled back below.
+    def guarded_loss(hyps, *args):
+        if not np.all(np.isfinite(hyps)):
+            raise _NonFiniteLoss
+        out = loss_function(hyps, *args)
+        values = out if isinstance(out, tuple) else (out,)
+        if not all(np.all(np.isfinite(v)) for v in values):
+            raise _NonFiniteLoss
+        return out
+
+    try:
+        optimization_result = minimize(
+                    guarded_loss,
+                    initial_guess,
+                    arguments,
+                    method=opt_method,
+                    jac=jac,
+                    options={
+                        "gtol": gtol ,
+                        "maxiter": max_iterations,
+                        "eps" : np.array([1e-3,1e-4,1e-4,1e-5])
+                    }
+                )
+        candidate = np.abs(optimization_result.x)
+    except _NonFiniteLoss:
+        print("optimization produced a non-finite loss or gradient; rolling back.")
+        candidate = np.full_like(initial_guess, np.nan)
 
     # Assign likelihood gradient, if it didn't explode
-    candidate = np.abs(optimization_result.x)
     if np.all(np.isfinite(candidate)) and np.all(candidate < maxhyps) and np.all(candidate > minhyps):
         # Optimization succedeed, so set new hyps
         gp_model.set_hyperparameters(candidate)
@@ -335,14 +354,21 @@ def train_offline(config, train_set, test_set):
                 file_log.write(f"Warning: no uncertainties returned for frame {i}\n")
                 continue
 
-            # Reduce 2D (nat, 3) to 1D (nat,): max absolute per atom
-            stds_per_atom = np.max(np.abs(stds), axis=1)
+            # Reduce 2D (nat, 3) to 1D (nat,): max per atom. FLARE returns
+            # negative stds to flag negative (numerically broken) variances;
+            # like FLARE's own OTF, those never trigger a call, and trigger
+            # and selection use the same signed values, so a call always adds
+            # at least one environment.
+            stds_per_atom = np.nanmax(np.asarray(stds), axis=1)
+            n_negative = int(np.sum(stds_per_atom < 0))
+            if n_negative:
+                file_log.write(f"Warning: {n_negative} negative variances in frame {i}\n")
 
             if np.max(stds_per_atom) > call_threshold:
                 oracle_calls +=1
 
                 #get high uncertainty configs
-                indices = np.flatnonzero(np.any(np.asarray(stds) > add_threshold, axis=1))
+                indices = np.flatnonzero(stds_per_atom > add_threshold)
                 # In discard mode we can rebuild from the accepted-additions
                 # record, so no C++ GP snapshot is needed (and keeping two live
                 # SparseGP C++ objects around can segfault in FLARE).
@@ -378,6 +404,10 @@ def train_offline(config, train_set, test_set):
                             kernels = sgp.sparse_gp.kernels
                             sgp.sparse_gp = SparseGP(kernels, *old_hyps[-3:])
                             sgp.sparse_gp.Kuu_jitter = old_jitter
+                            # The wrapper keeps one entry per training structure
+                            # in these lists; update_db appends to them again below.
+                            sgp.atom_indices = []
+                            sgp.rel_efs_noise = []
                             for rec in accepted_additions:
                                 sgp.update_db(
                                     FLARE_Atoms.from_ase_atoms(rec["conf"], copy_calc_results=True),
@@ -404,11 +434,14 @@ def train_offline(config, train_set, test_set):
                     # Record the actual parameters in use, including restored values.
                     file_hyps.write(f"{i}\t{' '.join(map(str, sgp.sparse_gp.hyperparameters))}\n")
                     file_hyps.flush()
-                    # This add was accepted (optimization accepted or no rollback).
-                    accepted_additions.append({
-                        "conf": conf, "forces": forces, "energy": energy, "stress": stress,
-                        "indices": np.array(indices, copy=True),
-                    })
+
+                # This addition stands (no optimization this call, optimization
+                # accepted, or rollback in accept mode): record it, so a later
+                # discard rollback replays every structure in the model.
+                accepted_additions.append({
+                    "conf": conf, "forces": forces, "energy": energy, "stress": stress,
+                    "indices": np.array(indices, copy=True),
+                })
 
                 if neglik is None:
                     neglik, _ = compute_negative_likelihood_grad_stable(
@@ -451,6 +484,8 @@ def train_offline(config, train_set, test_set):
     write(output_path(output_folder, 'added_structures.xyz'), added_structures)
     if len(rejected_additions) != 0:
         write(output_path(output_folder, 'rejected_structures.xyz'), rejected_additions)
+
+    print(f'{len(added_structures)} structures were added to the full set')
 
     #end logging
     now = datetime.now()

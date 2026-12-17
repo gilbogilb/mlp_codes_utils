@@ -12,19 +12,19 @@ Optional dependencies are split by functionality:
 
 | Extra | Package | Needed for |
 |-------|---------|------------|
-| `flare` | `mir-flare` | FLARE training |
 | `mace` | `mace` | MACE models |
 | `phonopy` | `phonopy` | Phonon calculations |
 | `snow` | `snow` | GCN/CNAP sorting, KL divergence |
 | `all` | all above | Everything |
 
 ```bash
-pip install -e ".[flare]"     # FLARE only
 pip install -e ".[mace]"      # MACE only
 pip install -e ".[all]"       # everything
 ```
 
 Additional optional packages (not pip-installable via extras):
+- FLARE (`mir-flare`) — FLARE training; install it from the FLARE fork with its
+  `scripts/macos/install_flare.sh`, not from PyPI
 - `tqdm` — progress bars (graceful fallback if missing)
 - `lammps` Python bindings — LAMMPS-based FLARE calculator
 

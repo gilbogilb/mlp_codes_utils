@@ -13,12 +13,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-flare = ["mir-flare"]
 mace = ["mace"]
 phonopy = ["phonopy"]
 snow = ["snow"]
 all = [
-  "mir-flare",
   "mace",
   "phonopy",
   "snow",

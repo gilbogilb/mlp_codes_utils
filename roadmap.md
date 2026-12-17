@@ -38,7 +38,7 @@ ASE calculator adapter. User-confirmed scope: **uncertainty module + calculator
   `predict_configs` (659-709), `eos_fcc_fit` (40), `low_index_surfen` (109),
   `clusters_excess_energy` (534), `energy_levels_crossings` (742),
   `dimer_curve`/`adsorbate_curve` (206/235), `main` (943).
-- `pyproject.toml` already has optional extra `flare = ["mir-flare"]`.
+- FLARE is intentionally not a pip extra: it is installed separately from the FLARE fork.
 - `tests/test_compute_test_errors.py` uses a mock calculator with only
   energy/forces/stress: new benchmark code must degrade gracefully.
 
