@@ -16,6 +16,7 @@ err_method: 'mae'
 
 calculator : "flare_lammps" #mace, flare, flare_lammps(recommended), nequip, eam_lammps are or will be implemented
 model_file : "output/lmp.flare" #model weights or general model file.
+#compute_uncertainty : True #calculator "flare" only (model_file = FLARE model JSON): adds *_std entries for energies. Default True
 
 compute_excess_energy : False
 compute_performance : False

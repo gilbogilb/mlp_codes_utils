@@ -106,7 +106,7 @@ Supported `calculator` values:
 - `"flare_lammps"` — FLARE via LAMMPS pair style (recommended for FLARE)
 - `"mace"` — MACECalculator (requires model path)
 - `"mace_mp"` — MACE-MP foundation model (no model file needed)
-- `"flare"` — native FLARE calculator (not yet implemented)
+- `"flare"` — native FLARE sparse GP from the model JSON (`SGP_Calculator.from_file`); slower than `flare_lammps`, but enables uncertainties
 - `"nequip"` — not yet implemented
 
 **Benchmarking functions:**
@@ -120,9 +120,20 @@ Supported `calculator` values:
 - `MD_performance(atoms, calc)` — MD steps/second benchmark
 - `predict_configs(calc, ...)` — predict on special configs with % difference vs DFT
 
+**Uncertainties:** with `calculator: flare`, `main` builds an uncertainty model (`get_unc_model`, disable with `compute_uncertainty: False`) and adds `e0_std` (cohesive energy), `gamma_std` (surface energies), `energy_std`/`excess_energy_std` (special configs) to the results.
+
 **Main entry** (`main(config_file)`): runs the full benchmark pipeline and writes a `{calculator}_benchmark.yaml` results file.
 
 **CLI:** `python -m mlputils.benchmark <config.yaml>`
+
+### `uncertainty.py`
+
+Single-point uncertainty estimates (FLARE sparse GP, DTC approximation; Vandermause et al. 2022). Model-agnostic front end over backend classes; only `FlareUncertainty` exists (single kernel, single species). FLARE is imported lazily.
+
+- `load_model(model_file)` / `FlareUncertainty(calc, kernels)` — backend; `calculate(atoms)` returns stds only (`energy_std`, `forces_std`, `stress_std`, `env_std`, `env_novelty`), `energy_covariance(structures)` the energy covariance
+- `compute_unc_config`, `compute_unc_env(kind="dtc"|"novelty")`, `compute_covariance`, `compute_unc_LC`, `compute_unc_surf_energy` — linear combinations include correlations between structures
+
+See `roadmap.md` for theory and open items.
 
 ### `phonons_fd_test.py`
 
@@ -177,4 +188,4 @@ All modules load config from a YAML file passed as a CLI argument. Key config ke
 - Isolated atom energy (`E_iso`) is subtracted from DFT energies for per-atom comparisons
 - Calculator-dependent isolated atom energy conventions are handled by computing the model's own `E_iso` internally
 - Output files are written to the current working directory (no configurable output path)
-- `phonons_fd_test.py` has hardcoded Cu defaults — not reusable without modification
+- `phonons_fd_test.py` has hardcoded Cu defaults — not reusable without modification - it's just a test, now implemented in benchmark.py

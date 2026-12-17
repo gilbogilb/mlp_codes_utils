@@ -37,15 +37,17 @@ except ImportError:
         return iterable
 
 
-def eos_fcc_fit(symbol, calc, alat, E_iso_model=None, pmppercent=3.0, output_folder='./'):
+def eos_fcc_fit(symbol, calc, alat, E_iso_model=None, pmppercent=3.0, output_folder='./', unc_model=None):
     """
-    Compute fcc bulk energy as a function of volume and fit the equation of state. 
+    Compute fcc bulk energy as a function of volume and fit the equation of state.
     A first tentative calculation around alat to find the calculator-predicted minimum
-    is followed by a second, more precise one around alat +- pmpercent*alat/100.0 to 
+    is followed by a second, more precise one around alat +- pmpercent*alat/100.0 to
     fit more precisely bulk modulus and cohesive energy.
 
     Returns a dictionary with computed bulk properties (lattice constant, cohesive energy, bulk modulus)
-    and writes a file with the V-E(V) curve ('eos.dat')
+    and writes a file with the V-E(V) curve ('eos.dat').
+    With an uncertainty model (mlputils.uncertainty), also 'e0_std': std of the energy
+    per atom of the fcc cell at a0 (the isolated-atom energy adds no uncertainty).
     """
 
 
@@ -98,6 +100,10 @@ def eos_fcc_fit(symbol, calc, alat, E_iso_model=None, pmppercent=3.0, output_fol
     bulk_properties["fcc_bulk"]['B']  = float(B)
     bulk_properties["fcc_bulk"]['a0'] = float(a0)
     bulk_properties["fcc_bulk"]['e0'] = float(e0)
+    if unc_model is not None:
+        from mlputils.uncertainty import compute_unc_config
+        cell = _bulk_cell(symbol, a0)
+        bulk_properties["fcc_bulk"]['e0_std'] = compute_unc_config(unc_model, cell)["energy_std"] / len(cell)
 
     #write eos data
     with open(output_path(output_folder, 'eos.dat'),'w') as f:
@@ -106,7 +112,7 @@ def eos_fcc_fit(symbol, calc, alat, E_iso_model=None, pmppercent=3.0, output_fol
 
     return bulk_properties
 
-def low_index_surfen(symbol, calc, lattice_constant, ecohesive=None, size=(1,1,8), vacuum=6.5, relax=True, relax_layers=2, fmax=1e-5, E_iso_model=None, output_folder='./'):
+def low_index_surfen(symbol, calc, lattice_constant, ecohesive=None, size=(1,1,8), vacuum=6.5, relax=True, relax_layers=2, fmax=1e-5, E_iso_model=None, output_folder='./', unc_model=None):
     """
     Compute surface energy of fcc low index surfaces (111) (110) (100).
     
@@ -131,7 +137,10 @@ def low_index_surfen(symbol, calc, lattice_constant, ecohesive=None, size=(1,1,8
         number of layers to be relaxed, starting on each side. The remaining ones will be fixed in place
     fmax:
         force tolerance for optimization. default to 1e-5 in ase units.
-        
+    unc_model:
+        optional uncertainty model (mlputils.uncertainty). If given, adds 'gamma_std' (J/m^2),
+        with the slab-bulk correlation included; the bulk reference is the fcc cell at lattice_constant.
+
     Returns a dictionary with the computed properties.
     """
 
@@ -177,6 +186,10 @@ def low_index_surfen(symbol, calc, lattice_constant, ecohesive=None, size=(1,1,8
         poten   = surf.get_potential_energy()
         surfen  = (poten - e_bulk*len(surf))/(2.*surface)*16.02
         surface_properties[surfname]={"gamma":float(surfen), "slab_energy": float(poten)}
+        if unc_model is not None:
+            from mlputils.uncertainty import compute_unc_surf_energy
+            bulk = _bulk_cell(symbol, lattice_constant)
+            surface_properties[surfname]["gamma_std"] = compute_unc_surf_energy(unc_model, surf, bulk)*16.02
 
     surface_properties['ecoh_for_surface_energy'] = e_bulk
     return surface_properties
@@ -656,12 +669,16 @@ def MD_performance(atoms, calc, steps=1000, temperature_K=1000):
 def perc_diff(reference, value):
     return (value-reference)/reference*100.
 
-def predict_configs(calc, e_iso_ref, files_to_predict, symbol, ref_cohesive_energy=None, E_iso_model=None, lattice_constant=None, output_folder='./'):
+def predict_configs(calc, e_iso_ref, files_to_predict, symbol, ref_cohesive_energy=None, E_iso_model=None, lattice_constant=None, output_folder='./', unc_model=None):
     """
     use calc to predict on configurations read from files. Notice: only the last config from each file is read and used for testing prediction.
     Only comparing energies for now. returning a dictionary that can be appended to the produced benchmark file.
     dft_bulk_energy should be passed if one wants to compute percentage errors on the excess energy as well
+    With an uncertainty model (mlputils.uncertainty), also 'energy_std' and 'excess_energy_std'
+    (the latter with the config-bulk correlation included; bulk = fcc cell at lattice_constant).
     """
+    if unc_model is not None:
+        from mlputils.uncertainty import compute_unc_config, compute_unc_LC
 
     results = {}
 
@@ -705,6 +722,13 @@ def predict_configs(calc, e_iso_ref, files_to_predict, symbol, ref_cohesive_ener
             results[dict_key]['excess_energy'] = float(model_ee)
             results[dict_key]['ref_excess_energy'] = float(ref_ee)
             results[dict_key]['perc_dif_ee']   = float(diff_ee)
+
+        if unc_model is not None:
+            results[dict_key]['energy_std'] = compute_unc_config(unc_model, atoms)["energy_std"]
+            if ref_cohesive_energy is not None:
+                bulk = _bulk_cell(symbol, lattice_constant)
+                coeffs = [1/n**(2./3.), -n/len(bulk)/n**(2./3.)]  #(E - n*E_bulk/N_bulk)/n^(2/3)
+                results[dict_key]['excess_energy_std'] = compute_unc_LC(unc_model, [atoms, bulk], coeffs)
 
     return results
 
@@ -918,8 +942,11 @@ def get_calc(config):
         calc = LAMMPSlib(lmpcmds=cmds, log_file=output_path(config.get("output_folder", "./"), "test.log"), keep_alive=True)
     
     elif calc_style == "flare":
-        from flare.bffs.gp.calculator import FLARE_Calculator as flare_calc #needs FLARE_Atoms objects
-        raise NotImplementedError("flare calculator not implemented yet")
+        #sparse GP from the model JSON (slower than flare_lammps, but gives uncertainties)
+        from flare.bffs.sgp.calculator import SGP_Calculator
+        calc, kernels = SGP_Calculator.from_file(model_file)
+        calc.kernels = kernels                  #the C++ kernels must stay alive with the calc
+        calc.gp_model.variance_type = "local"   #cheapest variance computed with each prediction
 
     elif calc_style == "mace":
         from mace.calculators import MACECalculator
@@ -938,6 +965,18 @@ def get_calc(config):
     return calc
 
 
+def get_unc_model(config, calc):
+    """Uncertainty backend (see mlputils.uncertainty) or None.
+    On by default for calculator "flare"; turn off with compute_uncertainty: False."""
+    if config.get("calculator") != "flare" or not config.get("compute_uncertainty", True):
+        return None
+    from mlputils.uncertainty import FlareUncertainty
+    return FlareUncertainty(calc, calc.kernels)
+
+
+def _bulk_cell(symbol, lattice_constant):
+    """Conventional fcc cell, as used for the model's bulk energy."""
+    return fcc(size=(1, 1, 1), latticeconstant=lattice_constant, symbol=symbol, pbc=(1, 1, 1))
 
 
 def main(config_file):
@@ -973,6 +1012,7 @@ def main(config_file):
 
     #init calculator
     calc = get_calc(setup)
+    unc_model = get_unc_model(setup, calc)  #None unless calculator is flare
 
     #error metric
     err_method = setup.get('err_method', 'mae') #default to mae
@@ -983,8 +1023,8 @@ def main(config_file):
 
     #compute bulk&surface values
     print('computing dft properties')
-    bulk_properties = eos_fcc_fit(symbol, calc, a_ref, E_iso_model=E_iso_model, output_folder=output_folder)
-    surf_properties = low_index_surfen(symbol, calc, bulk_properties['fcc_bulk']['a0'], E_iso_model=E_iso_model, output_folder=output_folder)
+    bulk_properties = eos_fcc_fit(symbol, calc, a_ref, E_iso_model=E_iso_model, output_folder=output_folder, unc_model=unc_model)
+    surf_properties = low_index_surfen(symbol, calc, bulk_properties['fcc_bulk']['a0'], E_iso_model=E_iso_model, output_folder=output_folder, unc_model=unc_model)
     properties = {**surf_properties, **bulk_properties}
 
     #compare with known dft values, compute and store percentage errors
@@ -1020,7 +1060,7 @@ def main(config_file):
     files_to_predict_folder = setup.get('special_configs_folder','./')
     files_to_predict_full = [files_to_predict_folder+file for file in files_to_predict_on]
     if files_to_predict_on:
-        results = predict_configs(calc, E_iso_ref, files_to_predict_full, symbol, ref_cohesive_energy=e_ref, E_iso_model=E_iso_model, lattice_constant=a_ref, output_folder=output_folder)
+        results = predict_configs(calc, E_iso_ref, files_to_predict_full, symbol, ref_cohesive_energy=e_ref, E_iso_model=E_iso_model, lattice_constant=a_ref, output_folder=output_folder, unc_model=unc_model)
         properties['special_configs'] = {}
         properties['special_configs'].update(results)
 

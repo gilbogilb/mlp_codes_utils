@@ -466,7 +466,7 @@ def train_offline(config, train_set, test_set):
                 file_log.flush()
 
             if (i+1)%10==0:
-                print(f'step {i+1} completed')
+                print(f'step {i+1} completed - added {len([conf for conf in train_set if "sparse_set" in conf.info])} structures, {sgp.sparse_gp.n_sparse} envs')
 
     ########
     #end of main loop
