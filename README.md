@@ -43,7 +43,7 @@ offline_training.py     →  trains FLARE Sparse GP potentials
 All modules are runnable from the command line:
 
 ```bash
-python -m mlputils.reference_dft_maker input|parse|plot <symbol> [args]
+mlpu_reference <dft_parameters.yaml> --input_ref|--input_conv|--parse
 python -m mlputils.makesets <config.yaml>
 python -m mlputils.offline_training <config.yaml>
 python -m mlputils.benchmark <config.yaml>
@@ -53,16 +53,20 @@ python -m mlputils.benchmark <config.yaml>
 
 ### 1. Generate DFT reference data
 
-Create `parameters.yml` and `parameters_relax.yml` in your working directory (see `reference_dft_maker.py` docstrings for keys), then:
+Copy and edit `workflows_examples/dft_parameters.yaml` (every key is commented), then:
 
 ```bash
-python -m mlputils.reference_dft_maker input chemical_symbol input_dft_parameters.yaml
-# run pw.x on the generated .pwi files, then:
-python -m mlputils.reference_dft_maker parse chemical_symbol isolated_atom_energy
+mlpu_reference dft_parameters.yaml --input_conv   # convergence scans
+mlpu_reference dft_parameters.yaml --input_ref    # reference calculations
+# run pw.x on the generated .pwi files (outputs: same name, .pwo), then:
+mlpu_reference dft_parameters.yaml --parse        # -> <output_folder>/parsed.yaml
 ```
 
-The parameter file supplies `vacuum`, `pseudo_dir`, and `output_folder`.
-Use `kpts: gamma` for Gamma-only calculations, or a positive integer for the
+Inputs are written to `<output_folder>/reference/<calculation>/` and
+`<output_folder>/convergence/<scan>/`, with a `manifest.yaml` of the resolved parameters.
+Calculations that need a lattice constant (`a0_tentative`, `a0_relax`, `a0_eos`) are
+skipped with a warning while it is unset: fill it in from the bulk results and rerun.
+Use `kpts_per_conv: gamma` for Gamma-only calculations, or a positive integer for the
 conventional-cell Monkhorst-Pack mesh (rescaled for slabs and phonon supercells).
 Use `koffset: null` or `0` for an unshifted mesh, `1` for shifts in all directions,
 or a three-element list such as `[1, 0, 1]`. Gamma inputs ignore mesh offsets.

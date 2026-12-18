@@ -27,27 +27,25 @@ Each module can also be run standalone from the command line (see Entry points b
 
 Generates Quantum ESPRESSO input files for DFT reference calculations and parses outputs.
 
-**Input generation functions** (write `.pwi` files):
-- `input_iso` — isolated atom (spin-polarized)
-- `input_eos` — equation of state (volume scan)
-- `input_fcc_relax` — vc-relax of bulk FCC
-- `input_surfaces` — 111/110/100 surface slabs with layer fixing
-- `input_isomers` — Ih/Dh/Oh clusters at 55 and 147 atoms
-- `input_dimers` — dimer separation scan
-- `input_phonons` — phonopy-generated displaced supercells
+**Input generation** is driven by one YAML (`workflows_examples/dft_parameters.yaml`): top-level DFT keys shared by all calculations, lattice constants `a0_tentative`/`a0_relax`/`a0_eos`, and `reference:`/`convergence:` blocks with one sub-block per calculation (any top-level key can be overridden there, e.g. `nspin`). Precedence: code defaults (`DEFAULTS`) < calculation defaults (`REFERENCE`/`CONVERGENCE`) < user top level < user block (`resolve`). Unknown keys raise. `write_inputs(config, section)` writes each calculation into `<output_folder>/<section>/<calculation>/` plus `manifest.yaml`; a calculation whose `a0` is unset is skipped with a warning.
 
-**Convergence study functions:**
-- `convergence_ewfc_input_maker` — plane-wave cutoff scan
-- `convergence_dual_input_maker` — dual (ecutrho/ecutwfc) scan
-- `convergence_kpoints_smearing_input_maker` — k-points + smearing scan
+Reference makers (each takes resolved parameters `p` and, if it needs one, `a0`):
+- `input_iso` — isolated atom (spin-polarized by default)
+- `input_eos` — equation of state (volume scan, `a0_tentative`)
+- `input_fcc_relax` — vc-relax of bulk FCC (`a0_tentative`)
+- `input_surfaces` — 111/110/100 slabs, `fixed_layers` central layers fixed, `_relax` suffix only for relaxations (`a0_relax`)
+- `input_isomers` — Ih/Dh/Oh clusters at 55 and 147 atoms (`a0_tentative`)
+- `input_dimers` — dimer separation scan, spin-polarized by default (`a0_tentative`)
+- `input_phonons` — phonopy-generated displaced supercells (`a0_relax`; skipped if phonopy is missing)
+
+Convergence makers: `convergence_ecutwfc`, `convergence_dual`, `convergence_kpts_smearing` (seeded rattle), `convergence_iso` (vacuum scan). Keys with no default (`REQUIRED` in `DEFAULTS`/`CONVERGENCE`) must be given in the YAML; `nspin` defaults to 1 everywhere unless a block overrides it.
 
 **Parsing:**
-- `parse_qe_results(symbol)` — reads `.pwo` files, fits EOS, computes surface energies, writes `{symbol}_reference_data.yaml`
-- `parse_phonons(files, phonon_file_in)` — reads QE forces, produces force constants
+- `parse_outputs(config)` — finds `<name>.pwo` next to every `<name>.pwi` under `reference/` and `convergence/` (missing outputs are reported), writes `<output_folder>/parsed.yaml`: benchmark keys first (`E_iso`, `fcc_lattice_constant`/`cohesive_energy`/`Bulk_modulus` from the EOS fit, `{facet}_surface_energy`), then scalars per calculation, `warnings`, `failed`, and all lists under `curves` at the end
+- `read_pwo(path, relax)` — reads with ASE (energy, forces, stress, final geometry); if ASE fails (e.g. ASE 3.22, pinned by FLARE, on spin-polarized output of recent QE) falls back to the pw.x text (`!` energy, total force, pressure, cell volume) with geometry from the `.pwi`, and records a warning. Phonons need the ASE path (per-atom forces)
+- Surface energies use the slab with the most layers (warning if several) and the relaxed-bulk energy per atom; isomers get excess energies and gaps; convergence scans get differences from the most converged point
 
-**CLI:** `python -m mlputils.reference_dft_maker input|parse|plot <symbol> [args]`
-
-Requires `parameters.yml` and `parameters_relax.yml` in the working directory for input generation.
+**CLI:** `mlpu_reference <dft_parameters.yaml> --input_ref|--input_conv|--parse`. `plot_references` is deprecated and still reads the old output format (to be restructured).
 
 ### `makesets.py`
 

@@ -1,8 +1,26 @@
-#get DFT parameters from a yaml file
-#write inputs
-#run pw.x from bash
-# OR
-# parse results from calcualtions
+"""Quantum ESPRESSO inputs for DFT reference data, and parsing of the results.
+
+Input generation is driven by one YAML file (see workflows_examples/dft_parameters.yaml):
+
+    mlpu_reference dft_parameters.yaml --input_ref    # reference calculations
+    mlpu_reference dft_parameters.yaml --input_conv   # convergence scans
+    mlpu_reference dft_parameters.yaml --parse        # outputs -> <output_folder>/parsed.yaml
+
+The YAML holds
+  * top-level DFT parameters shared by every calculation (ecutwfc, dual, kpts_per_conv, ...),
+  * three lattice constants: a0_tentative (a first guess), a0_relax (from the bulk
+    vc-relax) and a0_eos (from the EOS fit). A calculation that needs one of them is
+    skipped with a warning while it is missing: run the bulk calculations, write the
+    result in the YAML, run the command again;
+  * a `reference:` and a `convergence:` block, with one optional sub-block per
+    calculation (geometry settings, plus any top-level DFT key to override it there,
+    e.g. nspin).
+
+Precedence for each calculation: code defaults < calculation defaults < your
+top-level keys < your calculation block. Every calculation writes into its own
+subfolder of <output_folder>/reference or <output_folder>/convergence, and a
+manifest.yaml there records the resolved parameters and what was skipped.
+"""
 
 import yaml
 
@@ -11,155 +29,110 @@ from ase.build import bulk, fcc111, fcc110, fcc100
 from ase.cluster import Octahedron, Decahedron, Icosahedron
 from ase import Atoms
 from ase.units import Rydberg as ry
-from ase.units import kJ
+from ase.units import kJ, GPa
 from ase.eos import EquationOfState
 from ase.spacegroup import crystal
 from ase.constraints import FixAtoms
 
 import numpy as np
 
+import argparse
 import sys
 import os
-import glob
+import warnings
 from mlputils._outputs import output_path
 import re
 
-################################
-### convergence study makers ###
-################################
+##################
+### parameters ###
+##################
 
-def convergence_ewfc_input_maker(symbol, 
-                                 alat, 
-                                 pseudo_dir,
-                                 pseudos,
-                                 ewfc_range=(40, 45, 50, 55, 60, 65, 70, 80, 90, 100, 120), #in Ry!!!!
-                                 dual=8, 
-                                 smearing=0.008, #in Ry!!!
-                                 kpts=(8,8,8),
-                                 conv_thr=1e-6/ry, output_folder='./'):
-    
-    #make inputs for convergence calculations: ecutwfc
+REQUIRED = object()  # marks a key that has no default and must be given in the YAML
 
-    bulkfcc = bulk(symbol, 'fcc', alat, cubic=True)
+# Top-level keys: shared by all calculations, overridable in each calculation block.
+DEFAULTS = {
+    'symbol': REQUIRED,
+    'pseudos': REQUIRED,                # {element: pseudopotential file}
+    'pseudo_dir': REQUIRED,
+    'vacuum': REQUIRED,                 # A, per side, for slabs, clusters, dimers, atoms
+    'ecutwfc': REQUIRED,                # Ry
+    'dual': REQUIRED,                   # ecutrho = ecutwfc * dual
+    'kpts_per_conv': REQUIRED,          # MP points along a conventional cubic edge (k-point density);
+                                        # rescaled for other cells; 'gamma' for gamma only
+    'koffset': REQUIRED,                # 0, 1 or three 0/1 values
+    'econv_eV_peratom': REQUIRED,       # conv_thr = econv_eV_peratom * nat
+    'degauss_eV': REQUIRED,
+    'output_folder': './',
+    'a0_tentative': None,               # A, conventional fcc cell; calculations needing an
+    'a0_relax': None,                   # unset one are skipped
+    'a0_eos': None,
+    'smearing': 'mv',
+    'smearing_divider': 1.0,            # degauss = degauss_eV / smearing_divider
+    'mixing_beta': 0.7,
+    'mixing_mode': 'plain',
+    'electron_maxstep': 500,
+    'nspin': 1,
+    'starting_magnetization': 1.0,      # used only with nspin: 2
+    'etot_conv_thr_eV_peratom': 1e-4,   # relaxations only
+    'forc_conv_thr': 1e-3,              # relaxations only, Ry/Bohr
+}
 
-    input_data = {
-        'control': {
-            'calculation': 'scf',
-            'pseudo_dir': pseudo_dir,
-        },
-        'system': {
-            #'ecutwfc': ,
-            #'ecutrho': ,
-            'occupations': 'smearing',
-            'smearing': 'cold',
-            'degauss': smearing,
-        },
-        'electrons': {
-            'mixing_beta': 0.4,
-            'electron_maxstep': 500,
-            'mixing_mode': 'TF',
-            'conv_thr': conv_thr
-        },
-    }
-
-    for ecut in ewfc_range:
-        input_data['system']['ecutwfc'] = ecut
-        input_data['system']['ecutrho'] = dual*ecut
-        write(output_path(output_folder, f'{symbol}_bulk_ecut_{ecut}.pwi'), bulkfcc, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
-
-    return
-
-def convergence_dual_input_maker(symbol, 
-                                 alat, 
-                                 pseudo_dir,
-                                 pseudos,
-                                 ewfc, #in Ry!!!!
-                                 dual_range=(6,8,10,12), 
-                                 smearing=0.008, #in Ry!!!
-                                 kpts=(8,8,8),
-                                 conv_thr=1e-6/ry, output_folder='./'):
-    
-    #make inputs for convergence calculations: ecutwfc
-
-    bulkfcc = bulk(symbol, 'fcc', alat, cubic=True)
-
-    input_data = {
-        'control': {
-            'calculation': 'scf',
-            'pseudo_dir': pseudo_dir,
-        },
-        'system': {
-            'ecutwfc': ewfc,
-            #'ecutrho': parameters.get('dual')*parameters.get('ecutwfc'),
-            'occupations': 'smearing',
-            'smearing': 'cold',
-            'degauss': smearing,
-        },
-        'electrons': {
-            'mixing_beta': 0.4,
-            'electron_maxstep': 500,
-            'mixing_mode': 'TF',
-            'conv_thr': conv_thr*len(bulkfcc)
-        },
-    }
-
-    for d in dual_range:
-        input_data['system']['ecutrho'] = d*ewfc
-        write(output_path(output_folder, f'{symbol}_bulk_dual_{d}.pwi'), bulkfcc, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
-
-    return
-
-def convergence_kpoints_smearing_input_maker(symbol,
-                                            alat,
-                                            pseudo_dir,
-                                            pseudos,
-                                            ewfc,
-                                            dual,
-                                            smearing_range=(0.5/ry, 0.2/ry, 0.1/ry, 0.05/ry, 0.01/ry, 0.002/ry),#Ry
-                                            kpts_range=(6,8,10,12,14,18,22),
-                                            conv_thr=1e-6/ry
-                                            , output_folder='./'):
-
-    #make inputs for convergence calculations: ecutwfc
-
-    bulkfcc = bulk(symbol, 'fcc', alat, cubic=True)
-    pos = bulkfcc.get_positions()
-    bulkfcc.set_positions(
-        pos + np.random.normal(scale=0.05*alat, size=pos.shape)
-    )
-
-    input_data = {
-        'control': {
-            'calculation': 'scf',
-            'pseudo_dir': pseudo_dir,
-            'tstress' : True,
-            'tprnfor': True,
-        },
-        'system': {
-            'ecutwfc': ewfc,
-            'ecutrho': dual*ewfc,
-            'occupations': 'smearing',
-            'smearing': 'cold',
-        },
-        'electrons': {
-            'mixing_beta': 0.4,
-            'electron_maxstep': 500,
-            'mixing_mode': 'TF',
-            'conv_thr': conv_thr*len(bulkfcc)
-        },
-    }
-
-    for k in kpts_range:
-        for sm in smearing_range:
-            input_data['system']['degauss'] = sm
-            write(output_path(output_folder, f'{symbol}_bulk_kpts_{k}x{k}x{k}_smearing_{sm}.pwi'), bulkfcc, input_data=input_data, kpts=[k, k, k], pseudopotentials=pseudos)
-
-    return
+# Per-calculation defaults; REQUIRED keys must be given in the calculation's block
+# (unless it has enabled: false). `a0` names the lattice constant the calculation needs.
+REFERENCE = {
+    'isolated_atom': dict(mixing_mode='local-TF', electron_maxstep=1500),
+    'eos':           dict(a0='tentative', range_perc=[-3, 3], npoints=10),
+    'bulk_relax':    dict(a0='tentative'),
+    'surfaces':      dict(a0='relax', facets=['111', '110', '100'], size=[2, 2, 7], fixed_layers=3, relax=True),
+    'isomers':       dict(a0='tentative', sizes=[55, 147], shapes=['Ih', 'Oh', 'Dh'], mixing_mode='local-TF'),
+    'dimers':        dict(a0='tentative', range_nn=[0.65, 3.0], npoints=10, mixing_beta=0.05,
+                          mixing_mode='local-TF', electron_maxstep=1500),
+    'phonons':       dict(a0='relax', supercell=4, displacement=0.02),
+}
+CONVERGENCE = {
+    'ecutwfc':       dict(a0='tentative', values=REQUIRED),
+    'dual':          dict(a0='tentative', values=REQUIRED),
+    'kpts_smearing': dict(a0='tentative', kpts_values=REQUIRED, degauss_values=REQUIRED, rattle=0.05, seed=0),
+    'isolated_atom': dict(vacuum_values=REQUIRED, mixing_mode='local-TF', electron_maxstep=1500),
+}
 
 
-#############################
-### dft benchmarks makers ###
-#############################
+def load_parameters(path):
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def resolve(config, section, name):
+    """Parameters of one calculation, following the precedence in the module docstring.
+    Raises on unknown keys (so that typos do not pass silently) and on missing
+    required ones (block keys only if the calculation is enabled)."""
+    defaults = (REFERENCE if section == 'reference' else CONVERGENCE)[name]
+    top = {k: v for k, v in config.items() if k not in ('reference', 'convergence')}
+    unknown = set(top) - set(DEFAULTS)
+    if unknown:
+        raise ValueError(f'unknown top-level keys: {sorted(unknown)}')
+    block = (config.get(section) or {}).get(name) or {}
+    unknown = set(block) - set(DEFAULTS) - set(defaults) - {'enabled'}
+    if unknown:
+        raise ValueError(f'unknown keys in {section}.{name}: {sorted(unknown)}')
+    missing = [k for k, v in DEFAULTS.items() if v is REQUIRED and k not in top]
+    if missing:
+        raise ValueError(f'missing required top-level keys: {missing}')
+    p = {**DEFAULTS, **defaults, **top, **block}
+    missing = [k for k, v in defaults.items() if v is REQUIRED and p[k] is REQUIRED]
+    if missing and p.get('enabled', True):
+        raise ValueError(f'missing required keys in {section}.{name}: {missing} (or set enabled: false)')
+    return p
+
+
+def lattice_constant(p):
+    """The lattice constant a calculation needs (None if it needs none or it is missing)."""
+    return p.get(f"a0_{p['a0']}") if 'a0' in p else None
+
+
+#################
+### utilities ###
+#################
 
 def _gamma_kpoints(value):
     return value is None or (isinstance(value, str) and value.lower() == 'gamma')
@@ -174,7 +147,7 @@ def _kpts_grid(value):
 
 
 def _koffset(parameters):
-    value = parameters.get('koffset', parameters.get('offset', 0))
+    value = parameters['koffset']
     if value is None or (isinstance(value, str) and value.lower() in ('none', 'null')):
         return 0
     values = [value] * 3 if np.isscalar(value) else list(value)
@@ -182,104 +155,6 @@ def _koffset(parameters):
         raise ValueError('koffset must be 0, 1, or three 0/1 values')
     return tuple(int(v) for v in values)
 
-
-def input_from_yaml(parameters, nat, pseudo_dir, calc_type='scf', electron_maxstep=None, mixing_mode='plain'):
-    """
-    standard input_data maker from a yaml file. A few extra args are available, with default values.
-    nat: number of atoms in the system (energy convergence thresholds are extensive)
-    pseudo_dir: directory in which you have psuedopotential files   
-
-    """
-
-    input_data = {
-        'control': {
-            'calculation': calc_type,
-            'pseudo_dir': pseudo_dir,
-            'tstress': True,
-            'tprnfor': True,
-            'etot_conv_thr': parameters.get('etot_conv_thr_eV_peratom',1e-4)/ry*nat, #not used if not relaxing
-            'forc_conv_thr': parameters.get('forc_conv_thr', 1e-3)                   #not used if not relaxing
-        },
-        'system': {
-            'ecutwfc': parameters.get('ecutwfc'),
-            'ecutrho': parameters.get('ecutwfc')*parameters.get('dual'),
-            'occupations': 'smearing',
-            'smearing': parameters.get('smearing', 'mv'),
-            'degauss': parameters.get('degauss_eV')/ry,
-        },
-        'electrons': {
-            'mixing_beta': parameters.get('mixing_beta', 0.7),
-            'electron_maxstep': parameters.get('electron_maxstep', 500) if electron_maxstep is None else electron_maxstep,
-            'mixing_mode': mixing_mode,
-            'conv_thr': parameters.get('econv_eV_peratom')/ry*nat
-        },
-    }
-
-    return input_data
-
-def input_iso(symbol, pseudo_dir, parameters, nspin=2, starting_magnetization=1.0, vacuum=10.0, smearing_divider=1.0, mixing_beta=None):
-    #writes input for a spin-polarized calculation of an isolated atom.
-    #vacuum can be passed as an argument or in the parameters file.
-    #given that convergence is sometimes hard to reach, delicate parameters
-    #are chosen and ideally i would like to perform a first looser calculation
-    #and a second more precise one starting from the initially computed wfc
-    #so this function should write two input files
-    #smearing divider eventually further reduces the smearing passed from parameters
-    #as large smearing makes convergence very hard
-
-    #generate structure
-    iso_atom = Atoms([symbol],[[0.,0.,0.]], pbc=False)
-    iso_atom.center(vacuum = vacuum )
-
-    kpts    = None
-    pseudos = parameters.get('pseudos') 
-
-    input_data = input_from_yaml(parameters, len(iso_atom), pseudo_dir, electron_maxstep=1500, mixing_mode='local-TF')
-
-    #some case specific options for the input
-    input_data['system']['nspin'] = nspin
-    if nspin == 2:
-        input_data['system']['starting_magnetization'] = starting_magnetization
-
-    input_data['system']['degauss'] = input_data['system']['degauss']/smearing_divider
-
-    if mixing_beta is not None:
-        input_data['electrons']['mixing_beta'] = mixing_beta
-
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_iso_{vacuum}.pwi'), iso_atom, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
-    
-    return
-
-def input_eos(symbol, alat_0, pseudo_dir, parameters, range_perc=(-3,3), npoints=10):
-
-    k       = parameters.get('kpts')
-    offset  = _koffset(parameters)
-    pseudos = parameters.get('pseudos')
-
-    alats = np.linspace(alat_0*(1.+range_perc[0]/100.), alat_0*(1.+range_perc[1]/100.), npoints)
-
-    for a in alats:
-        bulkfcc = bulk(symbol, 'fcc', a, cubic=True)
-        input_data = input_from_yaml(parameters, len(bulkfcc), pseudo_dir, mixing_mode='TF')
-        write(output_path(parameters.get('output_folder', './'), f'{symbol}_fcc_{a:.3f}.pwi'), bulkfcc, input_data=input_data, kpts=_kpts_grid(k), pseudopotentials=pseudos, koffset = offset)
-
-    return
-
-def input_fcc_relax(symbol, alat_0, pseudo_dir, parameters):
-
-    k       = parameters.get('kpts')
-    offset  = _koffset(parameters)
-    pseudos = parameters.get('pseudos')
-
-    bulkfcc = bulk(symbol, 'fcc', alat_0, cubic=True)
-
-    nat = len(bulkfcc)
-
-    input_data = input_from_yaml(parameters, nat, pseudo_dir, calc_type='vc-relax', mixing_mode='TF')
-
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_fcc_relax.pwi'), bulkfcc, input_data=input_data, kpts=_kpts_grid(k), pseudopotentials=pseudos, koffset=offset)
-
-    return
 
 def kpts_equiv(length, kpts_ref, length_ref, floor=True):
     if _gamma_kpoints(kpts_ref):
@@ -300,404 +175,530 @@ def kpts_surf_calculator(cell, kpts_equivalent_conventional, a_ref, floor=True):
     ky = kpts_equiv(Ly, kpts_equivalent_conventional, a_ref, floor)
     return [kx, ky, 1]
 
-def input_surfaces(symbol, pseudo_dir, vacuum, parameters, size=(1,1,8), relax=True, relax_layers=2 ):
-    #writes quantum espresso inputs for relax calculations of surfaces
-    #fcc 111 110 100 with dft parameters from parameters_relax.
-    #Structures are created with the initial lattice constant parameters_relax[latticeconstant][symbol]
-    #and kpts are rescaled to have the equivalent of parameters_relax[kpts] points in the conventional
-    #fcc cell per planar direction
-    #add fixed middle layers
 
-    if relax:
-        mode='relax'
-    else:
-        mode='scf'
-
-    ref_lattice = parameters.get('latticeconstant')[symbol]
-    kpts_equiv  = parameters.get('kpts')
-    offset      = _koffset(parameters)
-    pseudos     = parameters.get('pseudos')
-
-    s111 = fcc111(symbol, size, a=ref_lattice, vacuum=vacuum)
-    s110 = fcc110(symbol, size, a=ref_lattice, vacuum=vacuum)
-    s100 = fcc100(symbol, size, a=ref_lattice, vacuum=vacuum)
-
-    k111 = kpts_surf_calculator(s111.get_cell(), kpts_equiv, ref_lattice)
-    k110 = kpts_surf_calculator(s110.get_cell(), kpts_equiv, ref_lattice)
-    k100 = kpts_surf_calculator(s100.get_cell(), kpts_equiv, ref_lattice)
-
-    nat = len(s111)
-
-    #fix deep bulk atoms
-    if relax:
-        for surf in [s111, s110, s100]:    
-            
-            layers_ids = surf.get_tags()
-            min_id, max_id = 1, max(layers_ids)
-            min_id_fix, max_id_fix = min_id + relax_layers, max_id - relax_layers
-            mask = [True if (lay_id>=min_id_fix and lay_id<=max_id_fix) else False for lay_id in layers_ids ]
-            c = FixAtoms(mask=mask)
-            surf.set_constraint(c)
-
-    input_data = input_from_yaml(parameters, nat, pseudo_dir, calc_type=mode)
-
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_surf_111_{size[0]}x{size[1]}x{size[2]}_relax.pwi'), s111, kpts=k111, koffset=offset, pseudopotentials=pseudos, input_data=input_data)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_surf_110_{size[0]}x{size[1]}x{size[2]}_relax.pwi'), s110, kpts=k110, koffset=offset, pseudopotentials=pseudos, input_data=input_data)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_surf_100_{size[0]}x{size[1]}x{size[2]}_relax.pwi'), s100, kpts=k100, koffset=offset, pseudopotentials=pseudos, input_data=input_data)
-
-    return
-
-def input_isomers(symbol, pseudo_dir, vacuum, parameters):
-    """
-    write inputs for relaxations of ih, dh, oh at 55 and 147 atoms.
-    uses parameters_relax to get reference lattice constants.
-    """
-
-    ref_lattice = parameters.get('latticeconstant')[symbol]
-    pseudos     = parameters.get('pseudos')
-
-    #55-atoms
-    ico  = Icosahedron(symbol, 3, ref_lattice)
-    octa = Octahedron(symbol, 5, 2, ref_lattice)
-    deca = Decahedron(symbol, 3, 3, 0, ref_lattice)
-
-    ico.center(vacuum=vacuum)
-    octa.center(vacuum=vacuum)
-    deca.center(vacuum=vacuum)
-
-    input_data = input_from_yaml(parameters, len(ico), pseudo_dir, calc_type='relax', mixing_mode='local-TF')
-
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Ih_{len(ico)}_relax.pwi'),  ico,  input_data=input_data, kpts=None, pseudopotentials=pseudos)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Oh_{len(octa)}_relax.pwi'), octa, input_data=input_data, kpts=None, pseudopotentials=pseudos)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Dh_{len(deca)}_relax.pwi'), deca, input_data=input_data, kpts=None, pseudopotentials=pseudos)
+def input_from_yaml(p, nat, calculation='scf'):
+    """pw.x namelists from resolved parameters ``p``; energy thresholds scale with nat.
+    starting_magnetization is set in _write (single species: starting_magnetization(1))."""
+    input_data = {
+        'control': {
+            'calculation': calculation,
+            'pseudo_dir': p['pseudo_dir'],
+            'tstress': True,
+            'tprnfor': True,
+            'etot_conv_thr': p['etot_conv_thr_eV_peratom']/ry*nat,  # not used if not relaxing
+            'forc_conv_thr': p['forc_conv_thr'],                    # not used if not relaxing
+        },
+        'system': {
+            'ecutwfc': p['ecutwfc'],
+            'ecutrho': p['ecutwfc']*p['dual'],
+            'occupations': 'smearing',
+            'smearing': p['smearing'],
+            'degauss': p['degauss_eV']/ry/p['smearing_divider'],
+            'nspin': p['nspin'],
+        },
+        'electrons': {
+            'mixing_beta': p['mixing_beta'],
+            'electron_maxstep': p['electron_maxstep'],
+            'mixing_mode': p['mixing_mode'],
+            'conv_thr': p['econv_eV_peratom']/ry*nat,
+        },
+    }
+    return input_data
 
 
-    #147-atoms
-    ico  = Icosahedron(symbol, 4, ref_lattice)
-    octa = Octahedron(symbol, 7, 3, ref_lattice)
-    deca = Decahedron(symbol, 4,4,0, ref_lattice)
+def _write(p, folder, name, atoms, calculation='scf', kpts=None):
+    """Write one pw.x input in <output_folder>/<folder>/<symbol>_<name>.pwi; return its path.
+    kpts: None/'gamma' (gamma point), an integer n (n x n x n grid) or an explicit 3-list."""
+    grid = list(kpts) if isinstance(kpts, (list, tuple)) else _kpts_grid(kpts)
+    path = output_path(os.path.join(p['output_folder'], folder), f'{p["symbol"]}_{name}.pwi')
+    write(path, atoms, format='espresso-in', input_data=input_from_yaml(p, len(atoms), calculation),
+          kpts=grid, koffset=_koffset(p) if grid is not None else 0, pseudopotentials=p['pseudos'])
+    if p['nspin'] == 2:
+        # ASE writes starting_magnetization(1) from the atoms' initial moments, and older
+        # versions rescale it by the valence: set the QE value (fraction, -1..1) directly.
+        with open(path) as f:
+            text = f.read()
+        with open(path, 'w') as f:
+            f.write(re.sub(r'starting_magnetization\(1\)\s*=\s*\S+',
+                           f"starting_magnetization(1) = {p['starting_magnetization']}", text))
+    return path
 
-    ico.center(vacuum=vacuum)
-    octa.center(vacuum=vacuum)
-    deca.center(vacuum=vacuum)
 
-    input_data = input_from_yaml(parameters, len(ico), pseudo_dir, calc_type='relax', mixing_mode='local-TF')
+def _bulk(p, a):
+    return bulk(p['symbol'], 'fcc', a, cubic=True)
 
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Ih_{len(ico)}_relax.pwi'),  ico,  input_data=input_data, kpts=None, pseudopotentials=pseudos)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Oh_{len(octa)}_relax.pwi'), octa, input_data=input_data, kpts=None, pseudopotentials=pseudos)
-    write(output_path(parameters.get('output_folder', './'), f'{symbol}_Dh_{len(deca)}_relax.pwi'), deca, input_data=input_data, kpts=None, pseudopotentials=pseudos)
 
-    return
+##############################
+### reference calculations ###
+##############################
 
-def input_dimers(symbol, separation_range, npoints, pseudo_dir, vacuum, parameters, smearing_divider=1.0, mixing_beta=0.05):
+def input_iso(p, folder='reference/isolated_atom'):
+    """Isolated atom (spin-polarized by default) in a cubic box."""
+    atom = Atoms([p['symbol']], [[0., 0., 0.]], pbc=False)
+    atom.center(vacuum=p['vacuum'])
+    return [_write(p, folder, 'iso', atom)]
 
-    kpts    = None
-    pseudos = parameters.get('pseudos') 
-    nat     = 2
 
-    input_data = input_from_yaml(parameters, nat, pseudo_dir, electron_maxstep=1500, mixing_mode='local-TF')
+def input_eos(p, a0, folder='reference/eos'):
+    """Conventional fcc cells over a0 * (1 + range_perc/100)."""
+    lo, hi = p['range_perc']
+    return [_write(p, folder, f'fcc_{a:.3f}', _bulk(p, a), kpts=p['kpts_per_conv'])
+            for a in np.linspace(a0*(1+lo/100.), a0*(1+hi/100.), p['npoints'])]
 
-    input_data['electrons']['mixing_beta'] = mixing_beta
-    input_data['system']['degauss'] = input_data['system']['degauss']/smearing_divider
 
-    #generate structures
-    for d in np.linspace(separation_range[0], separation_range[1], npoints):
+def input_fcc_relax(p, a0, folder='reference/bulk_relax'):
+    """vc-relax of the conventional fcc cell, starting from a0."""
+    return [_write(p, folder, 'fcc_relax', _bulk(p, a0), 'vc-relax', kpts=p['kpts_per_conv'])]
 
-        dimer = Atoms([symbol]*2, [[0.,0.,0.], [0.,0.,d]])
-        dimer.center(vacuum = vacuum) 
 
-        write(output_path(parameters.get('output_folder', './'), f'{symbol}_dimer_{d:.3f}.pwi'), dimer, input_data=input_data, kpts=kpts, pseudopotentials=pseudos)
-    
-    return
+def input_surfaces(p, a0, folder='reference/surfaces'):
+    """Slabs of the requested facets; the `fixed_layers` central layers are held
+    fixed when relaxing. k-points are rescaled from the conventional cell."""
+    builders = {'111': fcc111, '110': fcc110, '100': fcc100}
+    nx, ny, nl = p['size']
+    if not 0 <= p['fixed_layers'] <= nl:
+        raise ValueError('fixed_layers must be between 0 and the number of layers')
+    first = (nl - p['fixed_layers'])//2 + 1   # tags run 1..nl; central block is fixed
+    files = []
+    for facet in p['facets']:
+        slab = builders[str(facet)](p['symbol'], (nx, ny, nl), a=a0, vacuum=p['vacuum'])
+        if p['relax']:
+            fixed = (slab.get_tags() >= first) & (slab.get_tags() < first + p['fixed_layers'])
+            slab.set_constraint(FixAtoms(mask=fixed))
+        name = f'surf_{facet}_{nx}x{ny}x{nl}' + ('_relax' if p['relax'] else '')
+        files.append(_write(p, folder, name, slab, 'relax' if p['relax'] else 'scf',
+                            kpts=kpts_surf_calculator(slab.get_cell(), p['kpts_per_conv'], a0)))
+    return files
 
-def input_phonons(symbol, 
-                  alat_relax, 
-                  pseudo_dir, 
-                  parameters, 
-                  conv_thr=1e-10, 
-                  displacement_distance=0.02, 
-                  supercell_size=4, 
-                  files_prefix='phonopy_structure', #.pwi
-                  phonon_file='phonopy' #.yaml
-                  ):
 
-    """
-    use phonopy to write inputs for the calcualtions needed to get the phonon dispersion curve with 
-    the finite displacement method.
-    Some paramters to take extra care about:
-     - conv_thr: generally needs to be tighter than usual, default to 1e-10
-     - displacement_distance: the distance atoms should be displaced by in phonopy-generated configs
-    Currently only working for single-specie fcc materials. Filenames get the chemical symbol appended before them.
-    """
+ISOMERS = {  # size -> shape -> builder(symbol, a0)
+    55:  {'Ih': lambda s, a: Icosahedron(s, 3, a), 'Oh': lambda s, a: Octahedron(s, 5, 2, a),
+          'Dh': lambda s, a: Decahedron(s, 3, 3, 0, a)},
+    147: {'Ih': lambda s, a: Icosahedron(s, 4, a), 'Oh': lambda s, a: Octahedron(s, 7, 3, a),
+          'Dh': lambda s, a: Decahedron(s, 4, 4, 0, a)},
+}
 
+
+def input_isomers(p, a0, folder='reference/isomers'):
+    """Relaxations of Ih/Oh/Dh clusters of the requested sizes (55, 147)."""
+    files = []
+    for size in p['sizes']:
+        for shape in p['shapes']:
+            cluster = ISOMERS[size][shape](p['symbol'], a0)
+            cluster.center(vacuum=p['vacuum'])
+            files.append(_write(p, folder, f'{shape}_{len(cluster)}_relax', cluster, 'relax'))
+    return files
+
+
+def input_dimers(p, a0, folder='reference/dimers'):
+    """Dimers at separations range_nn (in units of the fcc nearest-neighbour distance a0/sqrt(2))."""
+    nn = a0/np.sqrt(2.)
+    files = []
+    for d in np.linspace(p['range_nn'][0]*nn, p['range_nn'][1]*nn, p['npoints']):
+        dimer = Atoms([p['symbol']]*2, [[0., 0., 0.], [0., 0., d]])
+        dimer.center(vacuum=p['vacuum'])
+        files.append(_write(p, folder, f'dimer_{d:.3f}', dimer))
+    return files
+
+
+def input_phonons(p, a0, folder='reference/phonons'):
+    """Finite-displacement supercells from phonopy (primitive fcc cell at a0, repeated
+    `supercell` times); also writes the phonopy yaml needed to parse the forces."""
     from phonopy import Phonopy
     from phonopy.structure.atoms import PhonopyAtoms
 
-    #structures generation (eventually put in another function)
-    #make an ase structure
-    cell = crystal(symbol, [(0.,0.,0.)], spacegroup=225, cellpar=[alat_relax, alat_relax, alat_relax, 90., 90., 90.], primitive_cell=True)
-
-    #phonopy stuff 
+    cell = crystal(p['symbol'], [(0., 0., 0.)], spacegroup=225, cellpar=[a0, a0, a0, 90., 90., 90.], primitive_cell=True)
     phcell = PhonopyAtoms(cell=cell.get_cell(), positions=cell.get_positions(), numbers=cell.get_atomic_numbers())
-    phonon = Phonopy(phcell, supercell_matrix=np.eye(3)*supercell_size)
-    phonon.generate_displacements(distance=displacement_distance)
-
-    input_data = {
-        'control': {
-            'calculation': 'scf',
-            'pseudo_dir': pseudo_dir,
-            'tprnfor': True,
-            'tstress': False
-        },
-        'system': {
-            'ecutwfc': parameters.get('ecutwfc'),
-            'ecutrho': parameters.get('ecutwfc')*parameters.get('dual'),
-            'occupations': 'smearing',
-            'smearing': 'cold',
-            'degauss': parameters.get('degauss_eV')/ry,
-        },
-        'electrons': {
-            'mixing_beta': 0.4,
-            'electron_maxstep': 500,
-            'mixing_mode': 'TF',
-            'conv_thr': conv_thr
-        },
-    }
-
-    pseudos = parameters.get('pseudos')
-    k_conv_cell = parameters.get('kpts')
-    koff = _koffset(parameters)
-
-    for i, supercell in enumerate(phonon.supercells_with_displacements):
-
-        atoms = Atoms(cell=supercell.cell, numbers=supercell.numbers, positions=supercell.positions, pbc=True)
-
-        k = kpts_equiv(atoms.cell.lengths()[0], k_conv_cell, alat_relax)
-
-        write(output_path(parameters.get('output_folder', './'), f'{symbol}_{files_prefix}_{i}.pwi'), atoms, input_data=input_data, kpts=_kpts_grid(k), pseudopotentials=pseudos, koffset=koff)
-    
-    phonon.save(output_path(parameters.get('output_folder', './'), f'{symbol}_{phonon_file}.yaml'))
-
-    return
+    phonon = Phonopy(phcell, supercell_matrix=np.eye(3)*p['supercell'])
+    phonon.generate_displacements(distance=p['displacement'])
+    files = []
+    for i, sc in enumerate(phonon.supercells_with_displacements):
+        atoms = Atoms(cell=sc.cell, numbers=sc.numbers, positions=sc.positions, pbc=True)
+        files.append(_write(p, folder, f'phonopy_structure_{i}', atoms,
+                            kpts=kpts_equiv(atoms.cell.lengths()[0], p['kpts_per_conv'], a0)))
+    yaml_file = output_path(os.path.join(p['output_folder'], folder), f'{p["symbol"]}_phonopy.yaml')
+    phonon.save(yaml_file)
+    return files + [yaml_file]
 
 
-#########################
-### parsing functions ###
-#########################
+################################
+### convergence calculations ###
+################################
 
-def parse_qe_results(symbol, E_iso_ry=None, directory="."):
-    """
-    Parse Quantum ESPRESSO output files and compute:
-    - E_iso: energy of isolated atom
-    - fcc_lattice_constant: equilibrium lattice constant from EOS fit
-    - cohesive_energy: cohesive energy per atom
-    - Bulk_modulus: from EOS fit
-    - 111/110/100 surface energies (for all layer configurations found)
-    
-    Writes output files:
-    - {symbol}_eos.dat: lattice constant vs energy
-    - {symbol}_dimer_dft.dat: dimer separation vs energy
-    - {symbol}_{miller}_layers.dat: number of layers vs surface energy for each surface type
-    """
-    results = {}
+def convergence_ecutwfc(p, a0, folder='convergence/ecutwfc'):
+    return [_write({**p, 'ecutwfc': e}, folder, f'bulk_ecut_{e}', _bulk(p, a0), kpts=p['kpts_per_conv'])
+            for e in p['values']]
 
-    # --- Isolated atom ---
-    #having some problems due to the magnetic moment not being read quite correctly.
-    #will be able to insert the isolated atom energy (in rydberg) from commandline
-    try:
-        iso = read(os.path.join(directory, f"{symbol}_iso.pwo"))
-        E_iso = iso.get_potential_energy()
-        results["E_iso"] = E_iso
-    except Exception as e:
-        print(f'Could not read the isolated atom file - {e}. Trying with user-specified argument...')
-        if E_iso_ry is not None:
-            E_iso = E_iso_ry*ry
-            results["E_iso"] = E_iso
-        else:
-            sys.exit('Could not read isolated atom energy from the .pwo file. Please provide it as argument to the qe parser function (generally ref_maker.py symbol E_iso_ry (in Rydberg!!))')
 
-    # --- EOS fit for bulk properties ---
-    # Collect all single-point fcc calculations (fixed lattice constants)
-    eos_files = sorted(glob.glob(os.path.join(directory, f"{symbol}_fcc_*.pwo")))
-    eos_files = [f for f in eos_files if "relax" not in f]
+def convergence_dual(p, a0, folder='convergence/dual'):
+    return [_write({**p, 'dual': d}, folder, f'bulk_dual_{d}', _bulk(p, a0), kpts=p['kpts_per_conv'])
+            for d in p['values']]
 
-    volumes, energies = [], []
-    for f in eos_files:
-        try:
-            atoms = read(f)
-            volumes.append(atoms.get_volume())
-            energies.append(atoms.get_potential_energy())
-        except Exception as e:
-            print(f'Could not read {f}: {e}')
 
-    #fit
-    if len(volumes)>0:
-        eos = EquationOfState(volumes, energies, eos="murnaghan")
-        v0, e0, B = eos.fit()
+def convergence_kpts_smearing(p, a0, folder='convergence/kpts_smearing'):
+    """Rattled conventional cell (displacements ~ rattle*a0, reproducible via seed)
+    over a grid of k-points and smearing widths (eV)."""
+    atoms = _bulk(p, a0)
+    atoms.positions += np.random.default_rng(p['seed']).normal(scale=p['rattle']*a0, size=atoms.positions.shape)
+    return [_write({**p, 'degauss_eV': s}, folder, f'bulk_kpts_{k}x{k}x{k}_smearing_{s}eV', atoms, kpts=k)
+            for k in p['kpts_values'] for s in p['degauss_values']]
 
-        #do some conversions
-        a0 = (4 * v0/len(atoms)) ** (1 / 3)
-        results["fcc_lattice_constant"] = float(a0)
-        results["a0_eos"] = float(a0)
-        # Bulk modulus: ASE returns it in eV/Å^3, convert to GPa
-        results["Bulk_modulus"] = float(B / kJ * 1e24)
 
-        #write e0 from eos
-        results["ecoh_eos"] = float(e0/len(atoms)-E_iso)
-
-        #write eos to file
-        alats = [(4*v/len(atoms)) ** (1/3) for v in volumes]
-        np.savetxt(f'{symbol}_eos.dat', np.column_stack((alats, energies)))
-        results['eos_file'] = f'{symbol}_eos.dat'
-    else:
-        print('No eos configurations found! skipping eos fitting...')
-
-    # parse data from bulk cell relaxation
-    # Use the relaxed bulk as reference
-    try:
-        bulk_relax = read(os.path.join(directory, f"{symbol}_fcc_relax.pwo"))
-        N_bulk = len(bulk_relax)
-        E_bulk = bulk_relax.get_potential_energy()
-        E_coh = (E_bulk / N_bulk) - E_iso
-        results["cohesive_energy"] = float(E_coh)
-        results["ecoh_relax"] = float(E_coh)
-        results["a0_relax"] = float( bulk_relax.get_cell().volume ** (1./3.)   )
-    except Exception as e:
-        print(f'Could not get data for the bulk relaxation calculation: {e}')
-
-    # --- Surface energies ---
-    # Surface energy = (E_slab - N_slab * E_bulk_per_atom) / (2 * A)
-    # Factor 2 because slab has two surfaces
-    if 'E_bulk' in dir() and 'N_bulk' in dir():
-        E_bulk_per_atom = E_bulk / N_bulk
-    else:
-        print('Warning: bulk relaxation data not available, skipping surface energies.')
-        E_bulk_per_atom = None
-
-    # Compute surface energies for multiple layer configurations
-    if E_bulk_per_atom is not None:
-        for miller in ["111", "110", "100"]:
-            surface_files = sorted(glob.glob(os.path.join(directory, f"{symbol}_surf_{miller}_*.pwo")))
-            layers_list = []
-            energies_list = []
-
-            for fname in surface_files:
-                try:
-                    # Extract number of layers from filename
-                    # Pattern: {symbol}_surf_{miller}_{nx}x{ny}x{nlayers}_relax.pwo
-                    basename = os.path.basename(fname)
-                    match = re.search(r'_(\d+)x(\d+)x(\d+)_relax\.pwo', basename)
-                    if match:
-                        nx, ny, nlayers = map(int, match.groups())
-                    else:
-                        print(f'Warning: Could not extract layer count from {basename}')
-                        continue
-
-                    slab = read(fname)
-                    N_slab = len(slab)
-                    E_slab = slab.get_potential_energy()
-                    cell = slab.get_cell()
-                    # Surface area from cross product of two in-plane lattice vectors
-                    A = np.linalg.norm(np.cross(cell[0], cell[1]))
-                    E_surf = (E_slab - N_slab * E_bulk_per_atom) / (2 * A)
-                    # Convert eV/Å^2 to J/m^2
-                    E_surf_Jm2 = E_surf * 16.0218
-
-                    layers_list.append(int(nlayers))
-                    energies_list.append(E_surf_Jm2)
-
-                except Exception as e:
-                    print(f'Could not read {fname}: {e}')
-
-            # Save surface energy data if any files were found
-            if layers_list:
-                # Sort by number of layers
-                sorted_data = sorted(zip(layers_list, energies_list), key=lambda x: x[0])
-                layers_list, energies_list = zip(*sorted_data)
-
-                # Write to file
-                outfile = f'{symbol}_{miller}_layers.dat'
-                np.savetxt(outfile, np.column_stack((layers_list, energies_list)))
-                results[f"{miller}_surface_energy_file"] = outfile
-
-                # Also store average for quick reference
-                avg_energy = np.mean(energies_list)
-                results[f"{miller}_surface_energy"] = float(avg_energy)
-
-    # --- dimers ---
-    dimers_files = sorted(glob.glob(os.path.join(directory, f"{symbol}_dimer_*.pwo")))
-    dimer_sep, dimer_ene = [], []
-    for f in dimers_files:
-        #check if the calculation worked - it might have not converged...
-        try:
-            atoms = read(f)
-            d = np.linalg.norm(atoms.positions[1]-atoms.positions[0])
-            dimer_sep.append(d)
-            dimer_ene.append(atoms.get_potential_energy())
-        except Exception as e:
-            print(f'Could not read data from {f} ({e}). It is possible the calculation did not converge...')
-    
-    np.savetxt(f'{symbol}_dimer_dft.dat', np.column_stack( (dimer_sep, dimer_ene) ) )
-    results["dimer_curve_file"] = f'{symbol}_dimer_dft.dat'
-
-    # --- Write to YAML ---
-    out_path = os.path.join(directory, f"{symbol}_reference_data.yaml")
-    with open(out_path, "w") as f:
-        yaml.dump(results, f, default_flow_style=False, sort_keys=False)
-
-    print(f"Results written to {out_path}")
-    return results
-
-def parse_phonons(files, phonon_file_in, phonon_file_out='phonopy_params.yaml', band_file_out='band.yaml'):
-
-    from phonopy import Phonopy, load
-
-    phonon = load(phonon_file_in)
-    forces = []
-
-    for f in files:
-        atoms = read(f)
-        forces.append(atoms.get_forces())
-        
-    phonon.forces = forces
-    phonon.produce_force_constants()
-    phonon.save(phonon_file_out, settings={"force_constants": True})
-    phonon.auto_band_structure(write_yaml=True, filename=band_file_out) #to plot: phonopy-bandplot bands.yaml
-
-    return
+def convergence_iso(p, folder='convergence/isolated_atom'):
+    """Isolated atom over box sizes (vacuum, A per side)."""
+    files = []
+    for v in p['vacuum_values']:
+        atom = Atoms([p['symbol']], [[0., 0., 0.]], pbc=False)
+        atom.center(vacuum=v)
+        files.append(_write(p, folder, f'iso_vacuum_{v}', atom))
+    return files
 
 
 #####################
 ### main wrappers ###
 #####################
 
-def write_all_inputs(args): #args=sys.argv
+REFERENCE_MAKERS = {'isolated_atom': input_iso, 'eos': input_eos, 'bulk_relax': input_fcc_relax,
+                    'surfaces': input_surfaces, 'isomers': input_isomers, 'dimers': input_dimers,
+                    'phonons': input_phonons}
+CONVERGENCE_MAKERS = {'ecutwfc': convergence_ecutwfc, 'dual': convergence_dual,
+                      'kpts_smearing': convergence_kpts_smearing, 'isolated_atom': convergence_iso}
 
-    if len(args) != 4:
-        sys.exit('usage: reference_dft_maker.py input <chemical_symbol> <parameters.yaml>')
 
-    #is there some reason to keep these separate?
-    # with open('parameters.yml', 'r') as f:
-    #     parameters = yaml.safe_load(f)
+def write_inputs(config, section):
+    """Write every enabled calculation of ``section`` ('reference' or 'convergence').
+    Calculations whose lattice constant is missing are skipped with a warning.
+    Returns the manifest, also written to <output_folder>/<section>/manifest.yaml."""
+    makers = REFERENCE_MAKERS if section == 'reference' else CONVERGENCE_MAKERS
+    unknown = set(config.get(section) or {}) - set(makers)
+    if unknown:
+        raise ValueError(f'unknown calculations in {section}: {sorted(unknown)}')
+    resolved = {name: resolve(config, section, name) for name in makers}  # validate before writing
+    manifest = {}
+    for name, maker in makers.items():
+        p = resolved[name]
+        if not p.get('enabled', True):
+            manifest[name] = {'skipped': 'disabled'}
+            continue
+        if 'a0' in p and lattice_constant(p) is None:
+            reason = f'needs a0_{p["a0"]}, which is not set'
+            warnings.warn(f'{section}.{name} skipped: {reason}')
+            manifest[name] = {'skipped': reason}
+            continue
+        try:
+            files = maker(p, lattice_constant(p)) if 'a0' in p else maker(p)
+        except ImportError as e:  # e.g. phonopy not installed
+            warnings.warn(f'{section}.{name} skipped: {e}')
+            manifest[name] = {'skipped': str(e)}
+            continue
+        manifest[name] = {'parameters': p,
+                          'files': [os.path.relpath(f, p['output_folder']) for f in files]}
+    out = output_path(os.path.join(config.get('output_folder', DEFAULTS['output_folder']), section), 'manifest.yaml')
+    with open(out, 'w') as f:
+        yaml.safe_dump(manifest, f, sort_keys=False)
+    return manifest
 
-    # with open('parameters_relax.yml', 'r') as f:
-    #     parameters_relax = yaml.safe_load(f)
 
-    with open(args[3], 'r') as f:
-        parameters = yaml.safe_load(f)
+###############
+### parsing ###
+###############
 
-    symbol     = args[2] #chemical symbol
-    vacuum     = parameters.get('vacuum')
-    pseudo_dir = parameters.get('pseudo_dir')
-    
-    alat_0     = parameters.get('latticeconstant')[symbol]
+# Each output is read with ASE (energy, forces, stress, final geometry). If ASE fails
+# (e.g. ASE 3.22, pinned by FLARE, on spin-polarized output of recent QE versions),
+# the energy, total force, pressure and cell volume are read from the pw.x text
+# ('!    total energy' etc.) and the geometry from the matching .pwi; the fallback is
+# reported in the warnings of parsed.yaml.
 
-    input_iso(symbol, pseudo_dir, parameters, smearing_divider=100.)
-    input_eos(symbol, alat_0, pseudo_dir, parameters)
-    input_fcc_relax(symbol, alat_0, pseudo_dir, parameters)
-    input_surfaces(symbol, pseudo_dir, vacuum, parameters)
-    input_isomers(symbol, pseudo_dir, vacuum, parameters)
-    input_dimers(symbol, separation_range=(alat_0/1.412*0.65, alat_0/1.412*3.0), npoints=10, pseudo_dir=pseudo_dir, vacuum=vacuum, parameters=parameters, smearing_divider=100.)
+J_M2 = 16.0218  # eV/A^2 -> J/m^2
+
+
+def read_pwo(path, relax=False):
+    """Results of one pw.x output: dict with 'energy' (eV), 'total_force' (eV/A, as
+    pw.x 'Total force'), 'pressure' (GPa), 'volume' (A^3, final cell), 'atoms' (final
+    geometry), 'forces' (N,3 array, ASE only) and 'reader' ('ase' or the reason ASE
+    failed). Raises ValueError with the reason if the file cannot be used."""
+    if not os.path.exists(path):
+        raise ValueError('missing')
+    with open(path) as f:
+        text = f.read()
+    if 'convergence NOT achieved' in text:
+        raise ValueError('scf not converged')
+    if relax and 'bfgs converged' not in text:
+        raise ValueError('relaxation not converged')
+    try:
+        atoms = read(path, format='espresso-out', index=-1)
+        results = atoms.calc.results
+        forces, stress = results.get('forces'), results.get('stress')
+        return dict(energy=float(results['energy']),
+                    total_force=float(np.linalg.norm(forces)) if forces is not None else None,
+                    pressure=float(-np.mean(stress[:3])/GPa) if stress is not None else None,
+                    volume=float(atoms.get_volume()), atoms=atoms, forces=forces, reader='ase')
+    except Exception as e:
+        result = _read_pwo_text(path, text)
+        result['reader'] = f"text ({type(e).__name__}{': ' + str(e) if str(e) else ''})"
+        return result
+
+
+def _read_pwo_text(path, text):
+    """Fallback: the last values pw.x prints, geometry from the .pwi next to the output."""
+    from ase.units import Bohr
+    energies = re.findall(r'^!\s+total energy\s+=\s+(\S+)\s+Ry', text, re.M)
+    if not energies:
+        raise ValueError('no total energy found')
+    forces = re.findall(r'Total force\s*=\s*(\S+)', text)
+    pressures = re.findall(r'P=\s*(\S+)', text)
+    volumes = re.findall(r'unit-cell volume\s*=\s*(\S+)\s*\(?a\.u\.\)?\^3', text)
+    pwi = path[:-4] + '.pwi'
+    if not os.path.exists(pwi):
+        raise ValueError(f'ASE could not read the output and {os.path.basename(pwi)} was not found')
+    return dict(energy=float(energies[-1])*ry,
+                total_force=float(forces[-1])*ry/Bohr if forces else None,
+                pressure=float(pressures[-1])/10. if pressures else None,
+                volume=float(volumes[-1])*Bohr**3 if volumes else None,
+                atoms=read(pwi, format='espresso-in'), forces=None)
+
+
+class _Parsed:
+    """Collects results: scalars per calculation, curves (lists), warnings, failures."""
+
+    def __init__(self):
+        self.reference, self.convergence, self.curves = {}, {}, {}
+        self.warnings, self.failed = [], {}
+
+    def warn(self, message):
+        warnings.warn(message)
+        self.warnings.append(message)
+
+    def read(self, name, files, relax=False):
+        """{path: result} for the usable files; the others go to failed[name]."""
+        ok = {}
+        for path in files:
+            try:
+                ok[path] = read_pwo(path, relax)
+            except ValueError as e:
+                self.failed.setdefault(name, {})[os.path.basename(path)] = str(e)
+                continue
+            if ok[path]['reader'] != 'ase':
+                self.warn(f"{name}: {os.path.basename(path)} read from the pw.x text, ASE failed: "
+                          f"{ok[path]['reader'][6:-1]}")
+        return ok
+
+
+def _files(folder, pattern):
+    """(match, .pwo path) pairs for the inputs (.pwi) in ``folder`` whose output name
+    fully matches ``pattern``: outputs that do not exist are then reported as missing."""
+    if not os.path.isdir(folder):
+        return []
+    names = [f[:-4] + '.pwo' for f in sorted(os.listdir(folder)) if f.endswith('.pwi')]
+    found = [(re.fullmatch(pattern, f), os.path.join(folder, f)) for f in names]
+    return [(m, path) for m, path in found if m]
+
+
+def _parse_reference(s, ref, out):
+    """Reference calculations in folder ``ref`` for element ``s``, into ``out``."""
+    E_iso = e_bulk = None
+    q = re.escape(s)
+
+    # isolated atom
+    iso = out.read('isolated_atom', [os.path.join(ref, 'isolated_atom', f'{s}_iso.pwo')])
+    if iso:
+        E_iso = next(iter(iso.values()))['energy']
+        out.reference['isolated_atom'] = {'E_iso': E_iso}
+
+    # equation of state (Murnaghan), conventional fcc cells
+    eos = out.read('eos', [p for _, p in _files(os.path.join(ref, 'eos'), rf'{q}_fcc_[\d.]+\.pwo')])
+    if len(eos) >= 5:
+        n = len(next(iter(eos.values()))['atoms'])
+        V = np.array([r['atoms'].get_volume() for r in eos.values()])
+        E = np.array([r['energy'] for r in eos.values()])
+        order = np.argsort(V)
+        v0, e0, B = EquationOfState(V[order], E[order], eos='murnaghan').fit()
+        res = {'a0_eos': float((4*v0/n)**(1/3)), 'Bulk_modulus': float(B/kJ*1e24), 'E0_per_atom': float(e0/n)}
+        if E_iso is not None:
+            res['ecoh_eos'] = float(e0/n - E_iso)
+        out.reference['eos'] = res
+        out.curves['eos'] = {'a0': [float((4*v/n)**(1/3)) for v in V[order]],
+                             'energy_per_atom': [float(e/n) for e in E[order]]}
+    elif eos:
+        out.warn(f'eos: only {len(eos)} usable points, no fit (need 5)')
+
+    # bulk vc-relax: the volume is the last one printed by pw.x
+    relax = out.read('bulk_relax', [os.path.join(ref, 'bulk_relax', f'{s}_fcc_relax.pwo')], relax=True)
+    if relax:
+        r = next(iter(relax.values()))
+        n = len(r['atoms'])
+        e_bulk = r['energy']/n
+        res = {'a0_relax': float((4*(r['volume'] or r['atoms'].get_volume())/n)**(1/3)),  # final cell
+               'E_per_atom': float(e_bulk)}
+        if E_iso is not None:
+            res['ecoh_relax'] = float(e_bulk - E_iso)
+        out.reference['bulk_relax'] = res
+
+    # surfaces, referenced to the relaxed bulk energy per atom
+    found = _files(os.path.join(ref, 'surfaces'), rf'{q}_surf_(\w+?)_(\d+)x(\d+)x(\d+)(?:_relax)?\.pwo')
+    if found and e_bulk is None:
+        out.warn('surfaces: no relaxed bulk energy, surface energies not computed')
+    elif found:
+        res, curves = {}, {}
+        for m, path in found:
+            r = out.read('surfaces', [path], relax=path.endswith('_relax.pwo')).get(path)
+            if r is None:
+                continue
+            cell = r['atoms'].get_cell()
+            gamma = (r['energy'] - len(r['atoms'])*e_bulk)/(2*np.linalg.norm(np.cross(cell[0], cell[1])))*J_M2
+            curves.setdefault(m.group(1), []).append((int(m.group(4)), float(gamma), os.path.basename(path)))
+        for facet, values in curves.items():
+            values.sort()
+            if len(values) > 1:
+                out.warn(f'surfaces {facet}: {len(values)} slabs found, using the thickest ({values[-1][0]} layers)')
+            res[facet] = {'surface_energy': values[-1][1], 'layers': values[-1][0], 'file': values[-1][2]}
+        out.reference['surfaces'] = res
+        out.curves['surfaces'] = {f: {'layers': [v[0] for v in vals], 'surface_energy': [v[1] for v in vals]}
+                                  for f, vals in curves.items()}
+
+    # isomers: energies, excess energies, gaps to the lowest isomer of each size
+    found = _files(os.path.join(ref, 'isomers'), rf'{q}_([A-Za-z]+)_(\d+)_relax\.pwo')
+    isomers = out.read('isomers', [p for _, p in found], relax=True)
+    res = {}
+    for m, path in found:
+        if path in isomers:
+            r = isomers[path]
+            entry = {'energy': float(r['energy'])}
+            if e_bulk is not None:
+                N = len(r['atoms'])
+                entry['excess_energy'] = float((r['energy'] - N*e_bulk)/N**(2/3))
+            res.setdefault(int(m.group(2)), {})[m.group(1)] = entry
+    for size, shapes in res.items():
+        lowest = min(e['energy'] for e in shapes.values())
+        for e in shapes.values():
+            e['gap_to_lowest'] = e['energy'] - lowest
+    if res:
+        out.reference['isomers'] = dict(sorted(res.items()))
+
+    # dimers: binding curve E - 2 E_iso
+    found = _files(os.path.join(ref, 'dimers'), rf'{q}_dimer_[\d.]+\.pwo')
+    dimers = out.read('dimers', [p for _, p in found])
+    if dimers:
+        d = np.array([r['atoms'].get_distance(0, 1) for r in dimers.values()])
+        E = np.array([r['energy'] for r in dimers.values()]) - (2*E_iso if E_iso is not None else 0.)
+        order = np.argsort(d)
+        key = 'binding_energy' if E_iso is not None else 'energy'
+        i = int(np.argmin(E))
+        out.reference['dimers'] = {'distance_min': float(d[i]), f'{key}_min': float(E[i])}
+        out.curves['dimers'] = {'distance': [float(x) for x in d[order]], key: [float(x) for x in E[order]]}
+
+    # phonons: forces of all displaced supercells -> force constants, band structure
+    folder = os.path.join(ref, 'phonons')
+    found = _files(folder, rf'{q}_phonopy_structure_(\d+)\.pwo')
+    if found:
+        found.sort(key=lambda mp: int(mp[0].group(1)))  # 2 before 10
+        try:
+            out.reference['phonons'] = _parse_phonons(s, folder, [p for _, p in found], out)
+        except ImportError as e:
+            out.warn(f'phonons: {e}')
+    return E_iso
+
+
+def _parse_phonons(s, folder, files, out):
+    from phonopy import load
+    phonon = load(os.path.join(folder, f'{s}_phonopy.yaml'))
+    if len(files) != len(phonon.supercells_with_displacements):
+        out.warn(f'phonons: {len(files)} outputs for {len(phonon.supercells_with_displacements)} displacements, not parsed')
+        return {}
+    results = out.read('phonons', files)
+    forces = [results[p]['forces'] for p in files if p in results]
+    if len(forces) < len(files) or any(f is None for f in forces):
+        out.warn('phonons: forces missing for some displacements (ASE must read them), not parsed')
+        return {}
+    phonon.forces = forces
+    phonon.produce_force_constants()
+    params, bands = os.path.join(folder, 'phonopy_params.yaml'), os.path.join(folder, 'band.yaml')
+    phonon.save(params, settings={'force_constants': True})
+    phonon.auto_band_structure(write_yaml=True, filename=bands)  # plot: phonopy-bandplot band.yaml
+    return {'phonopy_params': params, 'band_structure': bands}
+
+
+CONVERGENCE_FILES = {  # scan -> (file pattern, parameter names from the groups)
+    'ecutwfc':       (r'{s}_bulk_ecut_([\d.]+)\.pwo', ['ecutwfc']),
+    'dual':          (r'{s}_bulk_dual_([\d.]+)\.pwo', ['dual']),
+    'kpts_smearing': (r'{s}_bulk_kpts_(\d+)x\d+x\d+_smearing_([\d.eE+-]+)eV\.pwo', ['kpts', 'degauss_eV']),
+    'isolated_atom': (r'{s}_iso_vacuum_([\d.]+)\.pwo', ['vacuum']),
+}
+
+
+def _parse_convergence(s, conv, out):
+    """Each scan: energy per atom, total force, pressure; differences from the most
+    converged point (largest value; for kpts_smearing, largest k at each smearing)."""
+    for scan, (pattern, names) in CONVERGENCE_FILES.items():
+        found = _files(os.path.join(conv, scan), pattern.format(s=re.escape(s)))
+        results = out.read(scan, [p for _, p in found])
+        rows = []
+        for m, path in found:
+            if path in results:
+                r = results[path]
+                rows.append([_number(g) for g in m.groups()] +
+                            [r['energy']/len(r['atoms']), r['total_force'], r['pressure']])
+        if not rows:
+            continue
+        rows.sort()
+        groups = {}  # rows sharing all parameters but the first (kpts_smearing: same smearing)
+        for row in rows:
+            groups.setdefault(tuple(row[1:len(names)]), []).append(row)
+        curves, res = {}, {}
+        for key, rs in groups.items():
+            ref = rs[-1]
+            label = f'degauss_eV={key[0]}' if key else None  # only kpts_smearing has groups
+            curves[label] = {names[0]: [r[0] for r in rs],
+                             'energy_per_atom': [r[len(names)] for r in rs],
+                             'dE_meV_per_atom': [(r[len(names)] - ref[len(names)])*1e3 for r in rs],
+                             'total_force': [r[len(names)+1] for r in rs],
+                             'pressure_GPa': [r[len(names)+2] for r in rs]}
+            if len(rs) > 1:  # change between the two most converged points
+                res[label] = {'last_dE_meV_per_atom': (rs[-2][len(names)] - ref[len(names)])*1e3,
+                              f'last_{names[0]}': ref[0]}
+        out.convergence[scan] = res.get(None, res)
+        out.curves.setdefault('convergence', {})[scan] = curves.get(None, curves)
+
+
+def _number(text):
+    return int(text) if re.fullmatch(r'\d+', text) else float(text)
+
+
+def parse_outputs(config):
+    """Parse every pw.x output found under <output_folder>/reference and
+    <output_folder>/convergence (current naming conventions) and write
+    <output_folder>/parsed.yaml: benchmark keys first, then the scalars of each
+    calculation, warnings and failed files, and all lists (curves) at the end."""
+    s, folder = config['symbol'], config.get('output_folder', DEFAULTS['output_folder'])
+    out = _Parsed()
+    E_iso = _parse_reference(s, os.path.join(folder, 'reference'), out)
+    _parse_convergence(s, os.path.join(folder, 'convergence'), out)
+
+    eos, surf = out.reference.get('eos', {}), out.reference.get('surfaces', {})
+    benchmark = {'symbol': s, 'E_iso': E_iso,                      # names used by benchmark_setup.yaml
+                 'fcc_lattice_constant': eos.get('a0_eos'), 'cohesive_energy': eos.get('ecoh_eos'),
+                 'Bulk_modulus': eos.get('Bulk_modulus')}
+    for facet in ('111', '110', '100'):
+        benchmark[f'{facet}_surface_energy'] = surf.get(facet, {}).get('surface_energy')
+    parsed = {**benchmark, 'reference': out.reference, 'convergence': out.convergence,
+              'warnings': out.warnings, 'failed': out.failed, 'curves': out.curves}
+    path = output_path(folder, 'parsed.yaml')
+    with open(path, 'w') as f:
+        f.write('# units: eV, Angstrom, GPa, J/m^2 (surface energies); E_iso, energies: total, eV\n')
+        yaml.safe_dump(_plain(parsed), f, sort_keys=False)
+    return parsed
+
+
+def _plain(obj):
+    """numpy scalars and tuples -> plain Python, for yaml.safe_dump."""
+    if isinstance(obj, dict):
+        return {(str(k) if not isinstance(k, (str, int)) else k): _plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_plain(v) for v in obj]
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
+
 
 def plot_references(symbol, in_path=None, directory='.'):
     """
@@ -761,31 +762,33 @@ def plot_references(symbol, in_path=None, directory='.'):
 ### main code ###
 #################
 
-if __name__=='__main__':
 
-    if len(sys.argv)<2 or (not (sys.argv[1]=='input' or sys.argv[1]=='parse' or sys.argv[1] == 'plot')):
-        print(f'USAGE: {sys.argv[0]} <mode> <args>')
-        print('--------------------------')
-        print('if <mode>==input, args should be: <chemical_symbol> <parameters.yaml>')
-        print('vacuum, pseudo_dir, and output_folder are read from the parameter file.')
-        print('--------------------------')
-        print('if <mode>==parse, args should be: <chemical_symbol> [isolated_atom_energy_in_Rydberg - optional]')
-        print('--------------------------')
-        print('if <mode> == "plot", args should be: <chemical_symbol>')
-        sys.exit(1)
+def cli(argv=None):
+    """mlpu_reference dft_parameters.yaml --input_ref | --input_conv | --parse"""
+    parser = argparse.ArgumentParser(prog='mlpu_reference',
+                                     description='Quantum ESPRESSO inputs and parsing for DFT reference data.')
+    parser.add_argument('parameters', help='YAML file, e.g. workflows_examples/dft_parameters.yaml')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--input_ref', action='store_true', help='reference calculations')
+    mode.add_argument('--input_conv', action='store_true', help='convergence scans')
+    mode.add_argument('--parse', action='store_true', help='parse outputs into <output_folder>/parsed.yaml')
+    args = parser.parse_args(argv)
+    if args.parse:
+        config = load_parameters(args.parameters)
+        parsed = parse_outputs(config)
+        print(f"parsed {len(parsed['reference'])} reference calculations and {len(parsed['convergence'])} "
+              f"convergence scans into {os.path.join(config.get('output_folder', './'), 'parsed.yaml')}")
+        for name, files in parsed['failed'].items():
+            print(f'{name}: {len(files)} files not usable (see parsed.yaml)')
+        return
+    section = 'reference' if args.input_ref else 'convergence'
+    manifest = write_inputs(load_parameters(args.parameters), section)
+    for name, entry in manifest.items():
+        print(f'{section}.{name}: ' + (f"{len(entry['files'])} files" if 'files' in entry else f"skipped ({entry['skipped']})"))
 
-    if sys.argv[1] == 'input':
-        write_all_inputs(sys.argv)
-    
-    elif sys.argv[1] == 'parse':
-        symbol = sys.argv[2]
-        if len(sys.argv)>3:
-            parse_qe_results(symbol, E_iso_ry=float(sys.argv[3]) )
-        else:
-            parse_qe_results(symbol)
-        
-        parse_phonons(sorted(glob.glob(f"{symbol}_phonopy_structure_*.pwo")), f"{symbol}_phonopy.yaml")
 
-    elif sys.argv[1] == 'plot': #deprecated
-        symbol = sys.argv[2]
-        plot_references(symbol)
+if __name__ == '__main__':
+    if len(sys.argv) > 2 and sys.argv[1] == 'plot':  # deprecated, to be restructured
+        plot_references(sys.argv[2])
+    else:
+        cli()

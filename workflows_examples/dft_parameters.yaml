@@ -1,0 +1,85 @@
+# Parameters for mlpu_reference (mlputils.reference_dft_maker):
+#   mlpu_reference dft_parameters.yaml --input_conv   # convergence scans
+#   mlpu_reference dft_parameters.yaml --input_ref    # reference calculations
+# [required] keys have no default. Commented keys show their default.
+# Every top-level DFT key can be overridden inside a calculation block
+# (e.g. nspin, mixing_beta, degauss_eV, econv_eV_peratom).
+
+symbol: Cu                      # [required]
+output_folder: 'output/'        # default ./ ; inputs go to <output_folder>/reference/<calc>/ and <output_folder>/convergence/<calc>/
+pseudo_dir: 'pp/'               # [required]
+pseudos:                        # [required] pseudopotential file per element
+  Cu: "Cu.pbesol-dn-rrkjus_psl.1.0.0.UPF"
+
+# Lattice constants of the conventional fcc cell (A), default null. A calculation
+# that needs a missing one is skipped with a warning: fill them in as results come in.
+a0_tentative: 3.572             # first guess: EOS centre, vc-relax start, isomers, dimers, bulk convergence scans
+a0_relax: null                  # from reference/bulk_relax: surfaces, phonons
+a0_eos: null                    # from reference/eos (no calculation uses it by default)
+
+# DFT parameters shared by all calculations (same names as in pw.x where possible)
+ecutwfc: 55                     # [required] Ry
+dual: 8                         # [required] ecutrho = ecutwfc * dual
+kpts_per_conv: 14               # [required] MP points along a conventional cubic edge (k-point density),
+                                #   rescaled for slabs and phonon supercells; "gamma" for gamma only
+koffset: 0                      # [required] 0, 1, or three 0/1 values
+econv_eV_peratom: 1.e-7         # [required] electronic convergence, eV per atom (conv_thr = this * nat)
+degauss_eV: 0.1                 # [required] eV
+vacuum: 10.0                    # [required] A per side, for slabs, clusters, dimers, isolated atoms
+# smearing: 'mv'
+# smearing_divider: 1           # degauss = degauss_eV / smearing_divider
+# mixing_beta: 0.7
+# mixing_mode: 'plain'
+# electron_maxstep: 500
+# nspin: 1
+# starting_magnetization: 1.0   # only with nspin: 2
+# etot_conv_thr_eV_peratom: 1.e-4   # relaxations: QE needs both etot and forc thresholds met
+# forc_conv_thr: 1.e-3              # relaxations, Ry/Bohr
+
+reference:                      # every block is optional; enabled: false skips it
+  isolated_atom:
+    nspin: 2                    # spin-polarized atom (top-level default is 1)
+    smearing_divider: 100       # small smearing for the isolated atom
+    # mixing_mode: 'local-TF'
+    # electron_maxstep: 1500
+  eos:                          # needs a0_tentative
+    range_perc: [-3, 3]         # % around a0
+    npoints: 10
+  bulk_relax: {}                # vc-relax, needs a0_tentative
+  surfaces:                     # needs a0_relax
+    facets: ['111', '110', '100']
+    size: [2, 2, 7]             # nx, ny, layers
+    fixed_layers: 3             # central layers held fixed when relaxing
+    relax: true                 # false: scf, no _relax suffix
+  isomers:                      # Ih/Oh/Dh relaxations, needs a0_tentative
+    sizes: [55, 147]
+    shapes: ['Ih', 'Oh', 'Dh']
+    # mixing_mode: 'local-TF'
+  dimers:                       # needs a0_tentative
+    range_nn: [0.65, 3.0]       # separations in units of the nearest-neighbour distance a0/sqrt(2)
+    npoints: 10
+    nspin: 2                    # so that large separations approach 2 isolated (spin-polarized) atoms
+    # mixing_beta: 0.05
+    # mixing_mode: 'local-TF'
+    # electron_maxstep: 1500
+  phonons:                      # finite displacements with phonopy, needs a0_relax
+    supercell: 4                # of the primitive cell
+    displacement: 0.02          # A
+    econv_eV_peratom: 1.e-9     # forces need a tighter electronic convergence
+
+convergence:                    # each scan takes every other parameter from the top level
+  ecutwfc:                      # needs a0_tentative
+    values: [40, 45, 50, 55, 60, 65, 70, 80, 90, 100, 120]   # [required] Ry
+  dual:                         # needs a0_tentative
+    values: [6, 8, 10, 12]      # [required]
+  kpts_smearing:                # rattled conventional cell, needs a0_tentative
+    kpts_values: [6, 8, 10, 12, 14, 18, 22]               # [required] MP grid of the conventional cell
+    degauss_values: [0.5, 0.2, 0.1, 0.05, 0.01, 0.002]   # [required] eV
+    # rattle: 0.05              # std of displacements, in units of a0
+    # seed: 0
+  isolated_atom:                # vacuum convergence for the isolated atom
+    vacuum_values: [8, 10, 12, 15]   # [required] A per side
+    nspin: 2
+    smearing_divider: 100
+    # mixing_mode: 'local-TF'
+    # electron_maxstep: 1500

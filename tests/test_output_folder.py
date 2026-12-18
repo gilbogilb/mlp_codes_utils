@@ -1,3 +1,4 @@
+import importlib.util
 from pathlib import Path
 import numpy as np
 import pytest,yaml
@@ -59,15 +60,11 @@ def test_benchmark_main_outputs(tmp_path,monkeypatch,mode):
 @pytest.mark.parametrize('mode',['default','relative','absolute'])
 def test_dft_inputs(tmp_path,monkeypatch,mode):
  monkeypatch.chdir(tmp_path);setting,folder=folder_config(tmp_path,mode)
- params=dict(setting,ecutwfc=45,dual=8,degauss_eV=.1,econv_eV_peratom=1e-6,pseudos={'Cu':'Cu.UPF'},kpts=14,latticeconstant={'Cu':3.6})
+ params=dict(setting,symbol='Cu',ecutwfc=45,dual=8,degauss_eV=.1,econv_eV_peratom=1e-6,pseudos={'Cu':'Cu.UPF'},pseudo_dir='pp/',vacuum=10.,koffset=0,kpts_per_conv=14,a0_tentative=3.6,a0_relax=3.6,reference={'phonons':{'supercell':2,'enabled':importlib.util.find_spec('phonopy') is not None}})
  Path('parameters.yml').write_text(yaml.safe_dump(params))
- relaxed=dict(params);relaxed.pop('output_folder',None)
- Path('parameters_relax.yml').write_text(yaml.safe_dump(relaxed))
- d.write_all_inputs(['reference_dft_maker','input','Cu','parameters.yml'])
- for name in ['Cu_iso.pwi','Cu_fcc_relax.pwi','Cu_surf_111_1x1x8_relax.pwi','Cu_Ih_55_relax.pwi']:assert (folder/name).exists()
- d.input_phonons('Cu',3.6,'pseudos',params,supercell_size=2)
- assert (folder/'Cu_phonopy.yaml').exists() and (folder/'Cu_phonopy_structure_0.pwi').exists()
- if mode!='default':assert {p.name for p in tmp_path.iterdir() if p.is_file()}=={'parameters.yml','parameters_relax.yml'}
+ d.cli(['parameters.yml','--input_ref'])
+ for name in ['isolated_atom/Cu_iso.pwi','bulk_relax/Cu_fcc_relax.pwi','surfaces/Cu_surf_111_2x2x7_relax.pwi','isomers/Cu_Ih_55_relax.pwi',]+(['phonons/Cu_phonopy.yaml','phonons/Cu_phonopy_structure_0.pwi'] if importlib.util.find_spec('phonopy') else []):assert (folder/'reference'/name).exists()
+ if mode!='default':assert {p.name for p in tmp_path.iterdir() if p.is_file()}=={'parameters.yml'}
 
 def test_third_party_writer_restores_cwd_on_error(tmp_path):
  previous=Path.cwd()

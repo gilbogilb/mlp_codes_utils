@@ -184,12 +184,12 @@ def low_index_surfen(symbol, calc, lattice_constant, ecohesive=None, size=(1,1,8
         cell    = surf.get_cell()
         surface = np.linalg.norm(np.cross(cell[0],cell[1]))
         poten   = surf.get_potential_energy()
-        surfen  = (poten - e_bulk*len(surf))/(2.*surface)*16.02
+        surfen  = (poten - e_bulk*len(surf))/(2.*surface)*16.0218  #eV/A^2 -> J/m^2
         surface_properties[surfname]={"gamma":float(surfen), "slab_energy": float(poten)}
         if unc_model is not None:
             from mlputils.uncertainty import compute_unc_surf_energy
             bulk = _bulk_cell(symbol, lattice_constant)
-            surface_properties[surfname]["gamma_std"] = compute_unc_surf_energy(unc_model, surf, bulk)*16.02
+            surface_properties[surfname]["gamma_std"] = compute_unc_surf_energy(unc_model, surf, bulk)*16.0218
 
     surface_properties['ecoh_for_surface_energy'] = e_bulk
     return surface_properties
